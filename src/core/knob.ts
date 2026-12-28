@@ -1,10 +1,6 @@
 import { fromPhysics } from "./convert.ts";
-import { KNOB_FIELDS } from "./kinds.ts";
 import { KNOB_VALUES } from "./knob-values.ts";
-import type { KnobBaseInfo } from "./knob-values.ts";
 import type { KindName, MotionConfig, SpringKnob } from "./types.ts";
-
-export type { KnobBaseInfo };
 
 /**
  * Turns a bar's raw page values (in the order of the dials.json `path` array) into the knob's own form.
@@ -21,17 +17,17 @@ export const KNOB_CONVERT: Record<string, (raw: number[]) => number | SpringKnob
 
 const keyOf = (kind: KindName, field: string): string => `${kind}.${field}`;
 
-/** The base value and every bar's value for one knob. Throws on an unknown knob. */
-export function knobBase(kind: KindName, field: string): KnobBaseInfo {
+/** The base value for one knob. Throws on an unknown knob. */
+export function knobBase(kind: KindName, field: string): number | SpringKnob {
   const key = keyOf(kind, field);
-  const info = Object.hasOwn(KNOB_VALUES, key) ? KNOB_VALUES[key] : undefined;
-  if (!info) throw new RangeError(`unknown knob: ${key}`);
-  return info;
+  const base = Object.hasOwn(KNOB_VALUES, key) ? KNOB_VALUES[key] : undefined;
+  if (base === undefined) throw new RangeError(`unknown knob: ${key}`);
+  return base;
 }
 
 /** The file's override for this knob if it has one, else the base. */
 export function knob(cfg: MotionConfig, kind: KindName, field: string): number | SpringKnob {
-  const base = knobBase(kind, field).base.value;
+  const base = knobBase(kind, field);
   const override = cfg.kinds?.[kind]?.[field];
   return override === undefined ? base : override;
 }
@@ -42,9 +38,8 @@ function fmt(v: number): string {
   return Math.abs(v) >= 1 || Math.abs(short) >= 1 ? v.toFixed(1) : String(short);
 }
 
-/** `bar` is null when the bar that set the base has no folder under bars/. */
-function line(label: string, v: number, base: number, unit: string, bar: string | null): string {
-  const ref = bar === null ? `${fmt(base)}${unit}` : `(${bar}: ${fmt(base)}${unit})`;
+function line(label: string, v: number, base: number, unit: string): string {
+  const ref = `${fmt(base)}${unit}`;
   const here = `${label} ${fmt(v)}${unit}`;
   if (Math.abs(v - base) <= 1e-9 * Math.max(Math.abs(v), Math.abs(base))) return `${here}, at base ${ref}`;
   const dir = v > base ? "above" : "below";
@@ -59,16 +54,15 @@ function line(label: string, v: number, base: number, unit: string, bar: string 
  * Throws on an unknown knob or a value of the wrong shape.
  */
 export function knobDistance(field: string, value: number | SpringKnob): string[] {
-  const info = Object.hasOwn(KNOB_VALUES, field) ? KNOB_VALUES[field] : undefined;
-  if (!info) throw new RangeError(`unknown knob: ${field}`);
-  const { value: base, bar } = info.base;
+  const base = Object.hasOwn(KNOB_VALUES, field) ? KNOB_VALUES[field] : undefined;
+  if (base === undefined) throw new RangeError(`unknown knob: ${field}`);
   if (typeof base === "number") {
     if (typeof value !== "number") throw new TypeError(`${field}: expected a number`);
-    return [line(field, value, base, " s", bar)];
+    return [line(field, value, base, " s")];
   }
   if (typeof value === "number") throw new TypeError(`${field}: expected a spring`);
   return [
-    line(`${field}.visualDuration`, value.visualDuration, base.visualDuration, " s", bar),
-    line(`${field}.bounce`, value.bounce, base.bounce, "", bar),
+    line(`${field}.visualDuration`, value.visualDuration, base.visualDuration, " s"),
+    line(`${field}.bounce`, value.bounce, base.bounce, ""),
   ];
 }

@@ -9,9 +9,11 @@ import type { SpringKnob } from "../core/types.ts";
  *
  * - a duration, easing, spring or loop period typed as a literal outside `MOTION` and `KNOBS`. A copy
  *   of one of the kit's own bars skips this check (`literals: false`, see literalExemption): a copied
- *   bar keeps its own numbers. An adapted page runs it.
- * - every `setTimeout`, `setInterval`, `performance.now()` and `Date.now()` in page script, on every
- *   page, bar or not. They run on the wall clock, which the fixed clock cannot see. The check fails
+ *   bar keeps its own numbers. An adapted page runs it. In script, a duration passes when its line
+ *   carries `motion-kit:not-motion` (a time limit, such as how long to wait for a video). An easing, a
+ *   spring or a loop period is motion by its nature, so no marker excuses one.
+ * - every `setTimeout`, `setInterval`, `requestIdleCallback`, `performance.now()`, `Date.now()`, `new Date()` and
+ *   `document.timeline.currentTime` in page script, on every page, bar or not. They run on the wall clock, which the fixed clock cannot see. The check fails
  *   closed: a use passes only when its line carries one of two marker comments, `motion-kit:clock`
  *   (the page clock's own time read) or `motion-kit:not-motion` (a use that times no motion, such
  *   as a work budget).
@@ -24,14 +26,21 @@ import type { SpringKnob } from "../core/types.ts";
  * `{ duration: 300 }`, `stiffness: 200`), unless it combines with a `MOTION` or `KNOBS` value.
  */
 
-export type AuditResult = { failures: string[]; distances: string[] };
+type AuditResult = { failures: string[]; distances: string[] };
 /** A local script the page loads with `<script src>`, read by the caller. */
 export type PageScript = { src: string; text: string };
 
 /** `text` has its comments blanked out; `raw` keeps them, for the clock markers. */
 type Region = { kind: "js" | "css" | "markup"; start: number; text: string; raw: string; where: (offset: number) => string };
 
-export const CLOCK_MARKERS = ["motion-kit:clock", "motion-kit:not-motion"] as const;
+const NOT_MOTION = "motion-kit:not-motion";
+const CLOCK_MARKERS = ["motion-kit:clock", NOT_MOTION] as const;
+
+/** The whole line of `r` that holds `offset`, comments kept, so a marker on it can be read. */
+function rawLine(r: Region, offset: number): string {
+  const to = r.raw.indexOf("\n", offset);
+  return r.raw.slice(r.raw.lastIndexOf("\n", offset) + 1, to < 0 ? r.raw.length : to);
+}
 
 /** The slug a `motion-kit-bar` marker names, or null with no marker. */
 function barSlug(html: string): string | null {
@@ -142,8 +151,10 @@ function literals(r: Region): Hit[] {
     for (const m of text.matchAll(/\s(dur|begin)\s*=\s*["']\s*\d/gi)) out.push({ at: m.index, text: `the SVG ${m[1]} attribute is a duration typed as a literal outside MOTION and KNOBS` });
     return out;
   }
+  /** A script line marked as timing no motion: its durations are time limits. The marker is read in script only. */
+  const isLimit = (at: number) => r.kind === "js" && rawLine(r, at).includes(NOT_MOTION);
   for (const m of text.matchAll(/(?<![\w$.#-])(?:\d+\.?\d*|\.\d+)(?:ms|s)(?![\w$-])/g))
-    out.push({ at: m.index, text: `${m[0]} is a duration typed as a literal outside MOTION and KNOBS` });
+    if (!isLimit(m.index)) out.push({ at: m.index, text: `${m[0]} is a duration typed as a literal outside MOTION and KNOBS` });
   for (const m of text.matchAll(/\bcubic-bezier\s*\(|\bsteps\s*\(\s*\d|\bease-(?:in-out|in|out)\b/g))
     out.push({ at: m.index, text: `${m[0].replace(/\s*\($/, "(")} is an easing typed as a literal outside MOTION and KNOBS` });
   if (r.kind !== "js") return out;
@@ -155,6 +166,7 @@ function literals(r: Region): Hit[] {
     const numeric = /^-?[\d.]/.test(value);
     if (what !== "an easing" && !numeric) continue;
     if (numeric && Number(value) === 0) continue;
+    if (what === "a duration" && isLimit(m.index)) continue;
     // A number that combines with a MOTION or KNOBS value (`1 - MOTION.bounce`) is arithmetic on a
     // kept number, not a new one. Any other expression (`300 * k`) still holds a literal.
     const after = text.slice(m.index + m[0].length);
@@ -179,9 +191,7 @@ const WALL_CLOCK = /\b(setTimeout|setInterval|requestIdleCallback)\s*\(|\b(perfo
 function wallClock(r: Region): Hit[] {
   const out: Hit[] = [];
   for (const m of r.text.matchAll(WALL_CLOCK)) {
-    const from = r.raw.lastIndexOf("\n", m.index) + 1;
-    const to = r.raw.indexOf("\n", m.index);
-    const line = r.raw.slice(from, to < 0 ? r.raw.length : to);
+    const line = rawLine(r, m.index);
     if (CLOCK_MARKERS.some((k) => line.includes(k))) continue;
     const name = m[1] ?? (m[2] ? `${m[2]}()` : m[3] ? "new Date()" : m[4]!);
     out.push({

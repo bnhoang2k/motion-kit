@@ -12,6 +12,6 @@ const MOTION = { travelPx: 200, slideS: 0.4, staggerS: 0.12, ...{ beatS: 1, upS:
 const UNITS = { y: "px" };
 function valuesAfter(d) { if (d === null) return { y: 0 }; const M = MOTION; const k = Math.floor(d / M.beatS), u = d - k * M.beatS, a = M.growPx * (k + 1); const sh = u < M.upS ? (1 - Math.cos(Math.PI * u / M.upS)) / 2 : u < M.upS + M.downS ? (1 + Math.cos(Math.PI * (u - M.upS) / M.downS)) / 2 : 0; return { y: -a * sh }; }
 </script>
-<script src="beats.js"></script>
+<script src="../kinds/loop-load.js"></script>
 </body>
 </html>

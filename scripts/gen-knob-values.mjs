@@ -45,21 +45,16 @@ export function render(dials) {
   for (const [knob, list] of [...byKnob].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const bases = list.filter((d) => d.base === true);
     if (bases.length !== 1) throw new Error(`${knob}: needs exactly one "base": true entry, found ${bases.length}`);
-    const base = bases[0];
-    values[knob] = {
-      base: { value: clean(base.value), bar: base.bar },
-      bars: list.map((d) => ({ bar: d.bar, value: clean(d.value) })),
-    };
+    // The value alone: which bar set it stays in dials.json, so the shipped code is the same with and without the bars.
+    values[knob] = clean(bases[0].value);
   }
   return [
     HEADER,
     "",
-    "export interface KnobSpring { visualDuration: number; bounce: number }",
-    "export interface KnobValue { value: number | KnobSpring; bar: string | null }",
-    "export interface KnobBaseInfo { base: KnobValue; bars: KnobValue[] }",
+    'import type { SpringKnob } from "./types.ts";',
     "",
-    "/** Base value and every bar's value, by \"kind.field\". */",
-    `export const KNOB_VALUES: Record<string, KnobBaseInfo> = ${JSON.stringify(values, null, 2)};`,
+    "/** Base value by \"kind.field\". */",
+    `export const KNOB_VALUES: Record<string, number | SpringKnob> = ${JSON.stringify(values, null, 2)};`,
     "",
   ].join("\n");
 }

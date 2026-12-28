@@ -7,15 +7,19 @@ export type Reduced = "instant" | "fade";
 export interface Move {
   /** Seconds until the move looks done (Motion's visualDuration). */
   visualDuration: number;
-  /** 0 = no overshoot. Used only when a touch caused the move. Max 0.4. */
+  /** 0 = no overshoot. Used only when a touch caused the move. Max 0.4, or 0.8 on a film feel. */
   bounce: number;
   /** Optional scale target, for tap and attention. */
   amount?: number;
   reduced: Reduced;
 }
 
+/** Where a feel plays. "film" widens its bounce limit from 0.4 to 0.8, for rendered video. Absent means "ui". */
+export type Medium = "ui" | "film";
+
 export interface Feel {
   describe: string;
+  medium?: Medium;
   /** Seconds between items that move together. */
   stagger: number;
   moves: Record<MoveName, Move>;
@@ -54,6 +58,8 @@ export interface FeelOverride {
   /** Start from another feel, then apply this override. */
   extends?: string;
   describe?: string;
+  /** Inherited through `extends` when not set. */
+  medium?: Medium;
   stagger?: number;
   moves?: Partial<Record<MoveName, MoveOverride>>;
 }

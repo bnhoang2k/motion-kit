@@ -30,10 +30,13 @@ export function resolve(input: unknown = {}, source = "motion.json"): MotionConf
 
   const build = (name: string, fo: FeelOverride, base: Feel | undefined): void => {
     const moves: Record<string, Partial<Move>> = structuredClone(base?.moves ?? {});
-    for (const [m, mo] of Object.entries(fo.moves ?? {})) moves[m] = { ...(moves[m] ?? {}), ...mo };
+    // A key set to undefined, as a JS config can write it, inherits like a key that is left out.
+    for (const [m, mo] of Object.entries(fo.moves ?? {})) moves[m] = { ...(moves[m] ?? {}), ...Object.fromEntries(Object.entries(mo).filter(([, v]) => v !== undefined)) };
+    const medium = fo.medium ?? base?.medium;
     feels[name] = {
       // A feel with no base and no value gets undefined here; validate() reports it as missing.
       describe: fo.describe ?? base?.describe,
+      ...(medium !== undefined ? { medium } : {}),
       stagger: fo.stagger ?? base?.stagger,
       moves: moves as Feel["moves"],
     } as Feel;
@@ -84,7 +87,9 @@ export function resolve(input: unknown = {}, source = "motion.json"): MotionConf
     // Overrides only: a knob reader falls back to the base for any knob not named here.
     ...(overrides.kinds ? { kinds: structuredClone(overrides.kinds) } : {}),
   };
-  problems.push(...validate(out));
+  // A feel that failed above is reported already, so a surface that names it is not reported as well.
+  const use = out.use && Object.fromEntries(Object.entries(out.use).filter(([, feel]) => !failed.has(feel)));
+  problems.push(...validate(use ? { ...out, use } : out));
   if (problems.length) throw new MotionConfigError(problems, source);
   return out;
 }

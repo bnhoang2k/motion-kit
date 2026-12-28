@@ -1,9 +1,11 @@
-// A choreo page for the kind gate that starts on its own: with window.LOAD the two bars (x0, x1) slide in from load and the
-// page's own value, a loop that runs on, starts at load too, so no press is its cause. Without window.LOAD a tap starts both,
-// as loop-tap.js does. The page defines MOTION (endS: when the motion stops, Infinity for a loop that runs on; reducedAtS: the
-// still moment shown under reduced motion), UNITS and valuesAfter(d), d = seconds since the start (null before it). State is a
-// pure function of that time and the page clock. window.RESTART: a second tap restarts the page's own value from the second tap;
-// window.NOSEQ leaves the two bars out. window.TAPSEQ (with window.LOAD): the page's own value runs from load and a tap starts only the two bars.
+// A choreo page for the kind gate: a tap slides two bars (x0, x1) in and starts a value of the page's own, a loop that runs
+// on. With window.LOAD the page starts on its own: the bars slide in from load and the loop starts at load too, so no press
+// is its cause. The page defines MOTION (endS: when the motion stops, Infinity for a loop that runs on; reducedAtS: the
+// still moment shown under reduced motion), UNITS and valuesAfter(d), d = seconds since the start (null before it). State is
+// a pure function of that time and the page clock. window.RESTART: a second tap restarts the page's own value from the
+// second tap, as a page that restarts its animation on every tap does; else it keeps the first tap's clock. window.NOSEQ
+// leaves the two bars out. window.TAPSEQ (with window.LOAD): the page's own value runs from load and a tap starts only the
+// two bars.
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const seekMode = new URLSearchParams(location.search).has("seek");
 const els = {};

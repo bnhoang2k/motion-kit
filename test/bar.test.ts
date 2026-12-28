@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { run, type CliIo } from "../src/cli/run.ts";
@@ -19,9 +20,37 @@ const dial = (bar: string, over: Record<string, unknown> = {}) => ({
   knob: "idle.period", value: 4, unit: "s", bar, path: "loop.periodS", row: "Row 1", base: false, ...over,
 });
 
+/** Bad bars: each is the good fixture under its own name with one thing wrong, and that one thing is its one problem. */
+const BAD: Record<string, { problem: string; bar?: (good: Record<string, unknown>) => Record<string, unknown>; marker?: string }> = {
+  "bad-no-feel": { problem: "bar.json feel: missing", bar: () => ({ feel: undefined }) },
+  "bad-long-feel": {
+    problem: "bar.json feel: at most 300 characters, got 327",
+    bar: () => ({ feel: `One slow loop that ${"rises and falls and rises again, ".repeat(9)}then rests.` }),
+  },
+  "bad-unknown-moment": { problem: 'bar.json moments[0]: "not-a-moment" is not in bars/moments.json', bar: () => ({ moments: ["not-a-moment"] }) },
+  "bad-dial-path": {
+    problem: "bar.json dials[0].path: loop.speed is not in the MOTION block",
+    bar: (good) => ({ dials: [{ ...(good.dials as object[])[0], path: "loop.speed" }] }),
+  },
+  "bad-six-dials": { problem: "bar.json dials: needs 1 to 5 entries, got 6", bar: (good) => ({ dials: Array(6).fill((good.dials as object[])[0]) }) },
+  "bad-marker": { problem: 'index.html: the motion-kit-bar marker names "other", expected "bad-marker"', marker: "other" },
+};
+
+/** The four files of a bad bar, as repo-relative path to text. */
+function badFiles(slug: string): Record<string, string> {
+  const { bar, marker = slug } = BAD[slug]!;
+  const good = goodBar();
+  const files = Object.fromEntries(BAR_FILES.map((f) => [`${FIX}/${slug}/${f}`, fromDisk(`${FIX}/good/${f}`)!]));
+  files[`${FIX}/${slug}/index.html`] = fromDisk(`${FIX}/good/index.html`)!.replace('content="good"', `content="${marker}"`);
+  files[`${FIX}/${slug}/bar.json`] = JSON.stringify({ ...good, slug, ...bar?.(good) });
+  return files;
+}
+
+const fixtureSlugs = () => [...readdirSync(path.join(ROOT, FIX)), ...Object.keys(BAD)];
+
 /** Stubs kinds/idle/dials.json with one entry per fixture slug; every other path comes from disk. */
 function reader(dials: unknown[] | undefined = undefined, files: Record<string, string> = {}) {
-  const fixtures = readdirSync(path.join(ROOT, FIX));
+  const fixtures = fixtureSlugs();
   const entries = dials ?? fixtures.map((s) => dial(s, s === "bad-dial-path" ? { path: "loop.speed" } : {}));
   return (p: string): string | undefined => {
     if (Object.hasOwn(files, p)) return files[p];
@@ -47,15 +76,8 @@ describe("validateBar", () => {
     expect([...new Set(seen)].sort()).toEqual([...bar, "bars/moments.json", "kinds/idle/dial-set.json", "kinds/idle/dials.json"].sort());
   });
 
-  it.each([
-    ["bad-no-feel", "bar.json feel: missing"],
-    ["bad-long-feel", "bar.json feel: at most 300 characters, got 327"],
-    ["bad-unknown-moment", 'bar.json moments[0]: "not-a-moment" is not in bars/moments.json'],
-    ["bad-dial-path", "bar.json dials[0].path: loop.speed is not in the MOTION block"],
-    ["bad-six-dials", "bar.json dials: needs 1 to 5 entries, got 6"],
-    ["bad-marker", 'index.html: the motion-kit-bar marker names "other", expected "bad-marker"'],
-  ])("%s gives its one problem", (slug, problem) => {
-    expect(validateBar(`${FIX}/${slug}`, reader())).toEqual([problem]);
+  it.each(Object.entries(BAD).map(([slug, { problem }]) => [slug, problem] as const))("%s gives its one problem", (slug, problem) => {
+    expect(validateBar(`${FIX}/${slug}`, reader(undefined, badFiles(slug)))).toEqual([problem]);
   });
 
   it("flags a home path in notes.md", () => {
@@ -180,6 +202,21 @@ describe("validateBar", () => {
     expect(check({ channels })).toEqual(["trace.json: dotY tolerance 0.5, but max(2 x rebuildError 0.4, px floor 0.5) is 0.8"]);
   });
 
+  it("refuses a trace.json input that cannot play, and a key it does not know", () => {
+    const trace = JSON.parse(fromDisk(`${FIX}/good/trace.json`)!) as Record<string, unknown>;
+    const check = (over: Record<string, unknown>) => validateBar(`${FIX}/good`, reader(undefined, { [`${FIX}/good/trace.json`]: JSON.stringify({ ...trace, ...over }) }));
+    const input = (kind: string, samples: number[][]) => check({ input: { kind, samples } });
+    expect(input("pointer", [])).toEqual(["trace.json: a pointer input needs at least one sample"]);
+    expect(input("scroll", [])).toEqual(["trace.json: a scroll input needs at least one sample"]);
+    const times = ["trace.json: input sample times must be 0 or more and run forward"];
+    expect(input("scroll", [[100, 5], [0, 0], [50, 2]])).toEqual(times);
+    expect(input("pointer", [[0, 1, 1], [0, 2, 2]])).toEqual(times);
+    expect(input("scroll", [[-100, 5]])).toEqual(times);
+    // A recorded input is what the browser saw, so it need not sit on the 1/60 s grid.
+    expect(input("scroll", [[0, 0], [16.667, 3], [21, 4]])).toEqual([]);
+    expect(check({ extents: ["dotY"] })).toEqual(["trace.json: extents: unknown key"]);
+  });
+
   it("names each missing file, and a page with no MOTION block", () => {
     const read = reader(undefined, { [`${FIX}/good/index.html`]: '<meta name="motion-kit-bar" content="good">' });
     expect(validateBar(`${FIX}/good`, read)).toEqual([
@@ -299,7 +336,7 @@ describe("motion-kit validate-bar", () => {
     };
     return { api, out, err };
   }
-  const stub = { [path.join(ROOT, "kinds/idle/dials.json")]: JSON.stringify(readdirSync(path.join(ROOT, FIX)).map((s) => dial(s))) };
+  const stub = { [path.join(ROOT, "kinds/idle/dials.json")]: JSON.stringify(fixtureSlugs().map((s) => dial(s))) };
 
   it("exits 0 on a good folder", () => {
     const t = io(stub);
@@ -308,9 +345,18 @@ describe("motion-kit validate-bar", () => {
   });
 
   it("exits 1 and lists the problems", () => {
-    const t = io(stub);
-    expect(run(["validate-bar", path.join(ROOT, FIX, "bad-marker")], t.api)).toBe(1);
-    expect(t.err.join("")).toBe('index.html: the motion-kit-bar marker names "other", expected "bad-marker"\n');
+    // The command reads a folder, and takes the bar's name from it.
+    const root = mkdtempSync(path.join(os.tmpdir(), "motion-kit-bad-bar-"));
+    const dir = path.join(root, "bad-marker");
+    mkdirSync(dir);
+    try {
+      for (const [p, text] of Object.entries(badFiles("bad-marker"))) writeFileSync(path.join(dir, path.basename(p)), text);
+      const t = io(stub);
+      expect(run(["validate-bar", dir], t.api)).toBe(1);
+      expect(t.err.join("")).toBe('index.html: the motion-kit-bar marker names "other", expected "bad-marker"\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("exits 2 on a missing bar file or on JSON that does not parse, like validate", () => {

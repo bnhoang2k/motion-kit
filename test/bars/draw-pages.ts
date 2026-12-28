@@ -17,9 +17,9 @@ import path from "node:path";
 
 const DRAWS = path.resolve(import.meta.dirname, "../fixtures/gate-pages/draws");
 
-export type DrawsKind = "live" | "choreo" | "scroll";
-export type DrawScene = "scatter" | "deck" | "gaps" | "tilt" | "pop";
-export type Stream = "seeded" | "other-seed" | "unseeded";
+type DrawsKind = "live" | "choreo" | "scroll";
+type DrawScene = "scatter" | "deck" | "gaps" | "tilt" | "pop";
+type Stream = "seeded" | "other-seed" | "unseeded";
 
 export type Draws = {
   kind: DrawsKind;

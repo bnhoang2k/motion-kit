@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { atSize, GRID_EDGES, GRID_FAULTY, GRID_HONEST, PAGE_CASES, REVIEW_FAULTS, REVIEW_HONEST, RULING_CASES, sweepRead, type SweepCase } from "./stepped-cases.ts";
+import { atSize, GRID_EDGES, GRID_FAULTY, GRID_HONEST, PAGE_CASES, REVIEW_FAULTS, REVIEW_HONEST, RULING_CASES, SIZES, sweepRead, type SweepCase } from "./stepped-cases.ts";
 
 /**
  * The stepped sweep: the stepped pop rule (stepPops) must hold across the whole class of stepped motion, not only the
@@ -11,26 +11,15 @@ import { atSize, GRID_EDGES, GRID_FAULTY, GRID_HONEST, PAGE_CASES, REVIEW_FAULTS
  * prints) has its kind.
  */
 
-const SIZES = [12, 40, 120];
 const at = (name: string, sizes = SIZES) => sizes.map((s) => `${name}, ${s} px`);
 
 /**
- * Rows the rule gets wrong today. Each keeps its case and what it must give, and runs as `it.fails`: when the rule is
- * fixed, its row turns red and comes off its list. Names are exact, so any other row that goes wrong stays red. There
- * are two lists, so a reader can tell a code bug from a question the rules have not settled.
+ * Rows the rule gets wrong today: faults that the rules, read by their own words, pass. They are parked: no code change
+ * closes them without a decision on the rule, and each comment names the decision it needs. Each keeps its case and what
+ * it must give, and runs as `it.fails`: when the rule is fixed, its row turns red and comes off this list. Names are
+ * exact, so any other row that goes wrong stays red.
  */
-
-/**
- * Rows of the rule's table that the code fails: bugs against the rules, each waiting for its fix. It is empty: the pose
- * pop, the contact squash and the smear rows came off it when their fixes landed. A row here is a fix that has not.
- */
-const SPEC_TABLE_GAPS = new Set<string>([]);
-
-/**
- * Faults that the rules, read by their own words, pass. They are parked: no code change closes them without a
- * decision on the rule, and each comment names the decision it needs.
- */
-const PARKED_GAPS = new Set([
+const RULE_GAPS = new Set([
   // Needs a decision on rule 5 (look values get the spike only): a look value has no excursion
   // test. A fade drawing dropped early comes back less than 3 times the fade (steps 4.46 and 2.61 times, 1.7 times
   // alone against the way back), so it passes, though it failed under the old rule.
@@ -51,15 +40,13 @@ const PARKED_GAPS = new Set([
   ...at("a drawing knocked 0.75 lengths across a slow train's path and back"),
 ]);
 
-const RULE_GAPS = new Set([...SPEC_TABLE_GAPS, ...PARKED_GAPS]);
-
 type Row = [name: string, c: SweepCase, size: number | undefined];
 const rows = (cases: SweepCase[]): Row[] =>
   cases.flatMap((c): Row[] => (!c.fixed && (c.motion.unit ?? "px") === "px" ? SIZES.map((s): Row => [`${c.name}, ${s} px`, c, s]) : [[c.name, c, undefined]]));
 
-function check(c: SweepCase, size: number | undefined) {
+async function check(c: SweepCase, size: number | undefined) {
   const m = size === undefined ? c.motion : atSize(c.motion, size);
-  const { pops, drawings } = sweepRead(m);
+  const { pops, drawings } = await sweepRead(m);
   // A drawing gone by accident (the box left the viewport) would make a pass vacuous.
   if (!m.gone && !c.offView) expect(drawings.some((d) => d.gone)).toBe(false);
   const got = pops[0]?.kind ?? "pass";

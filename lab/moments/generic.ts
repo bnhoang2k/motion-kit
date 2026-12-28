@@ -87,15 +87,6 @@ const move: Moment = {
       play(ctx) {
         right = !right;
         const x = right ? stage.clientWidth - 96 : 0;
-        if (ctx.fadeTravel) {
-          // Candidate feel: no travel. Fade out, jump, fade back in.
-          const half = ctx.reducedFade / 2;
-          void finished(animate(el, { opacity: 0 }, { duration: half, ease: "linear" })).then(() => {
-            void animate(el, { x }, { duration: 0 });
-            return finished(animate(el, { opacity: 1 }, { duration: half, ease: "linear" }));
-          });
-          return;
-        }
         void go(el, { x }, ctx);
       },
     };

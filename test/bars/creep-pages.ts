@@ -35,7 +35,7 @@ function write(dir: string, name: string, html: string, script: string): string 
  * `minPxS` the speed never falls below it (a clamp that leaves the dot creeping for ever); with `stopPxS` it is set to 0
  * below it (the dot comes to rest).
  */
-export type Fling = { decayPerS?: number; minPxS?: number; stopPxS?: number };
+type Fling = { decayPerS?: number; minPxS?: number; stopPxS?: number };
 
 export function flingPage(dir: string, name: string, spec: Fling): string {
   const motion = JSON.stringify({ decayPerS: 4, minPxS: 0, stopPxS: 2, ...spec });
@@ -71,7 +71,7 @@ const busy = (S) => S.down || (S.rel && S.v > 0 && !reduced);
  * A scroll page: a scroll tick kicks a value `q` at `kickPxS`, which decays at `decayPerS` and, with `minPxS`, never falls
  * below that speed (it creeps for ever); with `stopPxS` it stops below it. Beside it the smoothed scroll position `p`.
  */
-export type ScrollKick = { kickPxS?: number; decayPerS?: number; minPxS?: number; stopPxS?: number };
+type ScrollKick = { kickPxS?: number; decayPerS?: number; minPxS?: number; stopPxS?: number };
 
 export function scrollKickPage(dir: string, name: string, spec: ScrollKick): string {
   const motion = JSON.stringify({ smoothS: 0.15, stepPx: 600, kickPxS: 400, decayPerS: 3, minPxS: 0, stopPxS: 1, ...spec });

@@ -7,7 +7,7 @@ import path from "node:path";
  * and the style sweep write them into a temp folder, so the cases live here as data.
  */
 
-export const STEPPED_JS = path.resolve(import.meta.dirname, "../fixtures/gate-pages/kinds/stepped/stepped.js");
+const STEPPED_JS = path.resolve(import.meta.dirname, "../fixtures/gate-pages/kinds/stepped/stepped.js");
 const F = 1000 / 60;
 
 /** A drawing: the time it starts, in ms, and the value y holds until the next drawing starts (null: NaN; "missing": no y). */
@@ -19,15 +19,16 @@ export type Drawing = [ms: number, value: number | null | "missing"];
  * them out, "malformed" names y in a string, "decoy" lists y under a small still box and the dot under no value, and
  * "index" reports y's unit as `index` while y still moves the dot. `halo` is the dot's halo in its record, left out
  * unless set. `x`, when set, is a second value's drawings (px, on the same period): it moves the dot along x, the
- * record lists it beside y, and trace.json marks it stepped beside y unless `stepped` is set.
+ * record lists it beside y, and trace.json marks it stepped beside y unless `stepped` is set. `declared` makes it a page of
+ * its own, no copied bar: the page names these values in its `__state().stepped`.
  */
-export type SteppedPage = { drawings: Drawing[]; periodMs?: number; unit?: string; stepped?: string[]; cuts?: number[]; sizePx?: number; record?: "none" | "malformed" | "decoy" | "index"; halo?: unknown; x?: Drawing[] };
+export type SteppedPage = { drawings: Drawing[]; periodMs?: number; unit?: string; stepped?: string[]; cuts?: number[]; sizePx?: number; record?: "none" | "malformed" | "decoy" | "index"; halo?: unknown; x?: Drawing[]; declared?: unknown };
 
 /** Frames of 1/60 s: a drawing that starts at frame `f` holds `y`. */
 type Pose = [frame: number, y: number];
 
 export const eis = (p: number) => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, p)))) / 2;
-export const rep = (h: number, n: number) => Array<number>(n).fill(h);
+const rep = (h: number, n: number) => Array<number>(n).fill(h);
 /** Holds alternating a and b, n of them: threes at 24 drawings a second are 7 and 8 frames at 60. */
 export const alt = (a: number, b: number, n: number) => Array.from({ length: n }, (_, i) => (i % 2 ? b : a));
 
@@ -47,7 +48,7 @@ function move(at: number, a: number, b: number, holds: number[], shares?: number
   return { poses, end: at + total };
 }
 
-export type CycleOptions = { shares?: number[]; restBefore?: number; top?: number; restAfter?: number; pre?: [hold: number, share: number][] };
+type CycleOptions = { shares?: number[]; restBefore?: number; top?: number; restAfter?: number; pre?: [hold: number, share: number][] };
 
 /**
  * One loop of a lift of `liftPx`: a rest, the rise (each drawing held `rise[k]` frames), a hold at the top, the fall
@@ -71,7 +72,7 @@ export function cycle(rise: number[], { shares, restBefore = 30, top = 40, restA
 }
 
 /** A page from y per frame over one loop of `frames` frames: a drawing wherever y changes. */
-export function fromFrames(frames: number, y: (f: number) => number): SteppedPage {
+function fromFrames(frames: number, y: (f: number) => number): SteppedPage {
   const drawings: Drawing[] = [];
   for (let f = 0; f < frames; f++) if (f === 0 || y(f) !== y(f - 1)) drawings.push([f * F, y(f)]);
   return { drawings, periodMs: frames * F };
@@ -331,6 +332,22 @@ export const oneWaySlideshow = (sizePx: number): SteppedPage => ({
   sizePx,
 });
 
+/** Things that step by nature, on pages of their own: a spinner of 12 spokes, a caret, a second hand, a sprite, a counter that rolls, stop-motion at 12 a second. */
+export const STEP_BY_NATURE: Record<string, SteppedPage> = {
+  spinner12: { drawings: Array.from({ length: 12 }, (_, k): Drawing => [(1000 / 12) * k, 30 * k]), periodMs: 1000, unit: "deg" },
+  caret: { drawings: [[0, 1], [530, 0]], periodMs: 1060, unit: "opacity" },
+  secondHand: { drawings: Array.from({ length: 60 }, (_, k): Drawing => [1000 * k, 6 * k]), periodMs: 60000, unit: "deg" },
+  sprite: { drawings: Array.from({ length: 8 }, (_, k): Drawing => [80 * k, k]), periodMs: 640, unit: "index" },
+  hop12: sweepPage({ rate: 12, timing: "even", chart: "even", drawings: 6 }),
+};
+/** Faults that a page may not hide by naming its value: a slide of 60 frames a second, smooth or with a teleport, and drawings with a pop. */
+export const STEP_FAULTS: Record<string, { page: SteppedPage; line: RegExp }> = {
+  smooth: { page: { drawings: Array.from({ length: 120 }, (_, k): Drawing => [k * F, Math.round(-4000 * (1 - Math.cos((Math.PI * k) / 60))) / 100]), periodMs: 2000 }, line: /^stepped: y changes in every frame, so it holds no drawings;/ },
+  smoothTeleport: { page: { drawings: Array.from({ length: 120 }, (_, k): Drawing => [k * F, k < 60 ? k / 4 : k < 119 ? 100 + k / 4 : 60]), periodMs: 2000 }, line: /^stepped: y changes in every frame, so it holds no drawings;/ },
+  teleport: { page: sweepPage({ rate: 12, timing: "even", chart: "even", drawings: 8, fault: "teleport" }), line: /^envelope: y at [\d.]+ ms jumps / },
+  spike: { page: sweepPage({ rate: 12, timing: "even", chart: "even", drawings: 8, fault: "spike" }), line: /^envelope: y at [\d.]+ ms jumps / },
+};
+
 /** A slug for a sweep case. */
 export const sweepSlug = (s: SweepSpec) => `r${s.rate}-${s.timing}-${s.shares ? `shares${s.shares.join("_")}` : s.chart}-${s.drawings}${s.fault ? `-${s.fault}` : ""}${s.sizePx === undefined ? "" : `-size${s.sizePx}`}`;
 
@@ -338,14 +355,14 @@ const html = (slug: string, p: SteppedPage) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="motion-kit-bar" content="${slug}">
+<meta name="${p.declared === undefined ? "motion-kit-bar" : "motion-kit-kind"}" content="${p.declared === undefined ? slug : "idle"}">
 <title>bar: ${slug}</title>
 <style>body { margin: 0 } #dot { position: fixed; left: 600px; top: 320px; width: 40px; height: 40px; border-radius: 50%; background: #333 }</style>
 </head>
 <body>
 <div id="dot"></div>
 <script>
-const MOTION = { drawings: ${JSON.stringify(p.drawings)}, periodMs: ${p.periodMs ?? 0}, unit: ${JSON.stringify(p.unit ?? "px")}, sizePx: ${p.sizePx ?? 40}, maxStepS: 0.05${p.record ? `, record: ${JSON.stringify(p.record)}` : ""}${p.halo === undefined ? "" : `, halo: ${JSON.stringify(p.halo)}`}${p.x ? `, x: ${JSON.stringify(p.x)}` : ""} };
+const MOTION = { drawings: ${JSON.stringify(p.drawings)}, periodMs: ${p.periodMs ?? 0}, unit: ${JSON.stringify(p.unit ?? "px")}, sizePx: ${p.sizePx ?? 40}, maxStepS: 0.05${p.declared === undefined ? "" : `, stepped: ${JSON.stringify(p.declared)}`}${p.record ? `, record: ${JSON.stringify(p.record)}` : ""}${p.halo === undefined ? "" : `, halo: ${JSON.stringify(p.halo)}`}${p.x ? `, x: ${JSON.stringify(p.x)}` : ""} };
 </script>
 <script src="../stepped.js"></script>
 </body>
@@ -358,6 +375,7 @@ export function writeSteppedBar(root: string, slug: string, p: SteppedPage): str
   const dir = path.join(root, slug);
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "index.html"), html(slug, p));
+  if (p.declared !== undefined) return path.join(dir, "index.html");
   writeFileSync(path.join(dir, "bar.json"), JSON.stringify({ slug, kinds: ["idle"] }));
   writeFileSync(path.join(dir, "trace.json"), JSON.stringify({ ...(p.stepped?.length === 0 ? {} : { stepped: p.stepped ?? (p.x ? ["y", "x"] : ["y"]) }), ...(p.cuts ? { cuts: p.cuts } : {}) }));
   return path.join(dir, "index.html");

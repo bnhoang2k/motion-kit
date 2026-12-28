@@ -1,8 +1,5 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { openPage } from "../../src/gate/harness.ts";
-import { ALL_RULES, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
-import { syntheticInput } from "../../src/gate/synthetic-input.ts";
 
 /**
  * A live or scroll page with a designed pause. On a live page a drag moves a dot one to one; on a scroll page a bar
@@ -21,7 +18,7 @@ import { syntheticInput } from "../../src/gate/synthetic-input.ts";
  * `loop.from` "input" the breath begins at the release (it holds 1 until then), and the page idles its rAF until the
  * input, then runs it for as long as the page is on screen.
  */
-export type Beat = {
+type Beat = {
   kind?: "live" | "scroll";
   beatMs: number;
   fadeMs?: number;
@@ -160,48 +157,4 @@ if (!seekMode) {
 `,
   );
   return file;
-}
-
-/**
- * The context the gate gives a page of this kind with its synthetic input, and that input's samples. `spanMs` is the
- * span the rules read.
- */
-export function beatContext(kind: "live" | "scroll"): RuleContext {
-  const input = syntheticInput(kind)!;
-  return { kind, input, cuts: [], spanMs: 6000 };
-}
-
-/**
- * The loopStopsAtRest rule on a beat page, driven by the synthetic input of its kind: the lines it prints. A page with a
- * designed pause is at rest only after its sequence ends.
- */
-export async function atRest(dir: string, b: Beat): Promise<string[]> {
-  const ctx = beatContext(b.kind ?? "live");
-  const p = await openPage(beatPage(dir, b), { input: ctx.input!.samples });
-  try {
-    return await ALL_RULES.find((r) => r.name === "loopStopsAtRest")!.check(p, ctx);
-  } finally {
-    await p.close();
-  }
-}
-
-/**
- * The rules named by `names`, run on a beat page: the shared rules (ALL_RULES) and the page's own kind's `rules`. A rule
- * the kind's list lacks, as pausesOffScreen on a live or scroll gate before it takes the idle rules, is not found.
- */
-export async function kindRulesOn(dir: string, b: Beat, names: string[]): Promise<string[]> {
-  const kind = b.kind ?? "live";
-  const { rules } = (await import(`../../kinds/${kind}/gate.ts`)) as { rules: KindRule[] };
-  const ctx = beatContext(kind);
-  const p = await openPage(beatPage(dir, b), { input: ctx.input!.samples });
-  try {
-    const out: string[] = [];
-    for (const name of names) {
-      const rule = [...ALL_RULES, ...rules].find((r) => r.name === name);
-      out.push(...(rule ? await rule.check(p, ctx) : [`${name}: the ${kind} gate has no such rule`]));
-    }
-    return out;
-  } finally {
-    await p.close();
-  }
 }

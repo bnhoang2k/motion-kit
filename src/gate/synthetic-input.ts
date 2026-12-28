@@ -1,5 +1,6 @@
 import type { KindName } from "../core/types.ts";
-import { FRAME_MS, replayInput, sleep, type GatePage, type InputSamples } from "./harness.ts";
+import { newStage, replayInput, sleep, type GatePage, type InputSamples } from "./harness.ts";
+import { FRAME_MS } from "./numbers.ts";
 
 /**
  * The input the kind gate plays when no recorded input exists. Every time sits on the 1/60 s
@@ -11,11 +12,11 @@ import { FRAME_MS, replayInput, sleep, type GatePage, type InputSamples } from "
  *   cannot pass for following the other.
  * - scroll: 3 wheel ticks of 100 px down, 50 ms apart, then 3 ticks up after a pause. The
  *   samples hold the window's scroll position, `[ms, scrollY]`. The ticks come close together, as
- *   in a flick, so the live run's clock gap (after 6 frames) lands while most of the scroll is
+ *   in a flick, so the live run's clock gap (as a value starts to move) lands while most of the scroll is
  *   still ahead: a page with no time-step cap then moves past its one-frame budget.
  * - choreo and sim: a tap at the viewport center: a press, lifted one frame later. A page that
  *   starts its motion on load and ignores the tap is judged on its load motion instead (see
- *   `inputAndSpan` in kind-gate.ts).
+ *   `planOf` in kind-gate.ts).
  * - idle: none.
  *
  * The input starts 250 ms in, so the page shows a still start first. A page that is still moving
@@ -26,11 +27,11 @@ import { FRAME_MS, replayInput, sleep, type GatePage, type InputSamples } from "
 /** Playwright's default viewport is 1280 by 720 px. */
 export const VIEWPORT_CENTER = [640, 360] as const;
 export const INPUT_START_MS = 15 * FRAME_MS;
-export const DRAG_PX = 300;
-export const DRAG_MS = 36 * FRAME_MS;
+const DRAG_PX = 300;
+const DRAG_MS = 36 * FRAME_MS;
 /** How deep the drag's curve dips, as a share of how far it goes right. */
 const DRAG_DIP = 0.4;
-export const TICK_PX = 100;
+const TICK_PX = 100;
 const TICK_GAP_FRAMES = 3;
 /** The ticks back up start this many frames after the first tick down. */
 const UP_AFTER_FRAMES = 72;
@@ -103,12 +104,18 @@ export async function driveInput(live: GatePage, input: InputSamples): Promise<v
   const start = performance.now();
   // The page opens at the top, so the first sample is a change from scroll position 0.
   let was = 0;
+  let begun = false;
   for (const [ms, y] of input.samples) {
     const dy = y - was;
     was = y;
     if (dy === 0) continue;
     const wait = start + ms - performance.now();
     if (wait > 0) await sleep(wait);
+    // What the page does before the first tick, such as an intro, is no answer to the input.
+    if (!begun) await newStage(live);
+    begun = true;
     await mouse.wheel(0, dy);
   }
+  if (!begun) await newStage(live);
+  await newStage(live);
 }

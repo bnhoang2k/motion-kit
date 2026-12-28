@@ -41,7 +41,7 @@ const scrollAt = (ms) => sampleAt(ms)[1];
 `;
 
 /** The page's HTML for `spec`, titled `name`. */
-export function jumpHtml(name: string, spec: JumpPage): string {
+function jumpHtml(name: string, spec: JumpPage): string {
   const seekAt = spec.wholeFrames ? "Math.floor(ms / F + 1e-6) * F" : "ms";
   return `<!doctype html>
 <html lang="en">

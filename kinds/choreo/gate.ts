@@ -1,8 +1,10 @@
+import { cutAt } from "../../src/gate/cuts.ts";
 import type { JSHandle } from "playwright";
-import { TOLERANCE_FLOORS } from "../../src/core/bar.ts";
-import { causedWindows, causesOf, repeatCause, type Cause } from "../../src/gate/causes.ts";
-import { FRAME_MS, type Frame, type GatePage, type InputSamples } from "../../src/gate/harness.ts";
-import { forLoops, loopsIn, rangeOf, reopen, REST_FRAMES, rolesOf, round, SEQUENCE_SCAN_MS, series, SETTLE_MS, spanOf, stillEps, valueNames, type KindRule } from "../../src/gate/kind-gate.ts";
+import { causedWindows, repeatCause, type Cause } from "../../src/gate/causes.ts";
+import type { Frame, GatePage, InputSamples } from "../../src/gate/harness.ts";
+import { FRAME_MS } from "../../src/gate/numbers.ts";
+import { causesIn, forLoops, loopsOf, rangeOf, reopen, REST_FRAMES, round, series, SETTLE_MS, spanOf, stillEps, unitFloor, valueNames, type KindRule } from "../../src/gate/kind-gate.ts";
+import { SEQUENCE_SCAN_MS } from "../../src/gate/motion.ts";
 import { VIEWPORT_CENTER } from "../../src/gate/synthetic-input.ts";
 import { rules as idleRules } from "../idle/gate.ts";
 
@@ -16,13 +18,13 @@ import { rules as idleRules } from "../idle/gate.ts";
  */
 
 /** The second trigger lands this long before, and again this long after, each piece starts. */
-export const INTERRUPT_MS = 8;
+const INTERRUPT_MS = 8;
 /** At most this many piece starts are tried, picked evenly across the sequences: 16 runs. */
-export const MAX_BOUNDARIES = 8;
+const MAX_BOUNDARIES = 8;
 /** A value jumps when one frame moves it more than this many times its largest frame step in the clean run... */
-export const JUMP_STEPS = 2.5;
+const JUMP_STEPS = 2.5;
 /** ...plus this share of its range. */
-export const JUMP_RANGE = 0.01;
+const JUMP_RANGE = 0.01;
 /** A rest matches one of the page's own rests within this share of the value's range, or its unit's floor. */
 const SAME_REST = 0.02;
 /** The toggle run plays the second trigger this long after the clean sequence ends. */
@@ -66,28 +68,34 @@ const interrupt: KindRule = {
   async check(page, ctx) {
     const span = spanOf(ctx);
     const frames = await page.frames(0, span);
+    // A measured value says when a piece starts and when the page rests, though how it moves is not judged.
+    const every = await page.everyFrame(0, span);
     const { units } = await page.state();
-    const loops = loopsIn(await rolesOf(page, ctx));
-    const names = valueNames(frames).filter((n) => !loops.has(n));
-    const causes = ctx.causes ?? causesOf(ctx.input);
-    const windows = causedWindows(frames, causes, loops);
+    const loops = await loopsOf(page, ctx);
+    const names = valueNames(every).filter((n) => !loops.has(n));
+    const causes = causesIn(ctx);
+    const windows = causedWindows(every, causes, loops);
     const seqEnd = (k: number) => {
       // A load has no caused window; its sequence ends where every value rests.
       const c = causes[k]!;
       if (c.kind !== "load") return windows[causes.slice(0, k).filter((x) => x.kind !== "load").length]![1];
-      return causedWindows(frames, [{ ...c, kind: "press" }], loops)[0]![1];
+      return causedWindows(every, [{ ...c, kind: "press" }], loops)[0]![1];
     };
-    const per = causes.map((c, k) => ({ c, k, b: boundariesOf(frames, names, causes, k) }));
+    const per = causes.map((c, k) => ({ c, k, b: boundariesOf(every, names, causes, k) }));
     if (!per.some((p) => p.b.length >= 2)) {
       const first = per.find((p) => p.b.length === 1);
       return [first ? `interrupt: every value starts at ${round(first.b[0]!)} ms; one onset is not a sequence` : "interrupt: no value moves after the cause, so there is no sequence to interrupt"];
     }
     // The second trigger lands after the cause stops: a repeat inside the press would be the press itself.
-    const tries: Boundary[] = per.filter((p) => p.b.length >= 2).flatMap((p) => p.b.filter((ms) => ms - INTERRUPT_MS > p.c.stopMs + 1e-6).map((ms) => ({ cause: p.c, k: p.k, ms })));
+    const triesAt = (from: string[]): Boundary[] =>
+      per.filter((p) => p.b.length >= 2).flatMap((p) => boundariesOf(every, from, causes, p.k).filter((ms) => ms - INTERRUPT_MS > p.c.stopMs + 1e-6).map((ms) => ({ cause: p.c, k: p.k, ms })));
+    // The starts of the page's own values are tried first; a measured one's (a count that ticks) take what is left.
+    const own = evenPick(triesAt(names.filter((n) => !ctx.measured?.includes(n))), MAX_BOUNDARIES);
+    const read = triesAt(names).filter((t) => !own.some((o) => o.k === t.k && Math.abs(o.ms - t.ms) <= FRAME_MS + 1e-6));
+    const tries = [...own, ...(read.length > 0 && own.length < MAX_BOUNDARIES ? evenPick(read, Math.max(2, MAX_BOUNDARIES - own.length)) : [])].slice(0, MAX_BOUNDARIES);
     // A loop is no piece of the sequence, so it has no rest to keep, but a second trigger may not make it jump either.
     const all = valueNames(frames);
-    const ranges = new Map(all.map((n) => [n, rangeOf(series(frames, n))]));
-    const floorOf = (n: string) => (units[n] !== undefined && Object.hasOwn(TOLERANCE_FLOORS, units[n]!) ? TOLERANCE_FLOORS[units[n]!]! : 0);
+    const ranges = new Map(valueNames(every).map((n) => [n, rangeOf(series(every, n))]));
     const valueAt = (fs: Frame[], ms: number, n: string) => fs.reduce((best, f) => (Math.abs(f.ms - ms) < Math.abs(best.ms - ms) ? f : best), fs[0]!).values[n] ?? Number.NaN;
     // A run's frames, and its raw frames: a stepped value's jump test compares its drawings, raw against raw.
     const run = async (input: ReturnType<typeof repeatCause>, from: number, to: number): Promise<{ fs: Frame[]; raw: Frame[] }> => {
@@ -108,13 +116,13 @@ const interrupt: KindRule = {
     const restOf = async (input: InputSamples, from: number, length: number): Promise<Record<string, number> | null> => {
       const p = await reopen(page, { input: input.samples });
       try {
-        let fs = await p.frames(from, from + length + SETTLE_MS);
+        let fs = await p.everyFrame(from, from + length + SETTLE_MS);
         const still = (xs: Frame[]) => names.every((n) => {
           const v = series(xs, n).slice(-REST_FRAMES - 1);
           const eps = stillEps(Math.max(ranges.get(n)!, rangeOf(v)));
           return v.every((x, i) => i === 0 || !(Math.abs(x - v[i - 1]!) > eps));
         });
-        if (fs.length > 0 && !still(fs)) fs = await p.frames(from, from + SEQUENCE_SCAN_MS);
+        if (fs.length > 0 && !still(fs)) fs = await p.everyFrame(from, from + SEQUENCE_SCAN_MS);
         return fs.length > 0 ? fs[fs.length - 1]!.values : null;
       } finally {
         await p.close();
@@ -156,7 +164,7 @@ const interrupt: KindRule = {
       return rested.area > 0 ? rested.at : rode.area > 0 ? rode.at : null;
     };
     try {
-      for (const t of evenPick(tries, MAX_BOUNDARIES)) {
+      for (const t of tries) {
         const end = seqEnd(t.k);
         const length = end - t.cause.startMs;
         if (!toggles.has(t.k)) {
@@ -167,7 +175,15 @@ const interrupt: KindRule = {
         }
         const inClean = (f: Frame) => f.ms >= t.cause.startMs - 1e-6 && f.ms <= end + FRAME_MS + 1e-6;
         const clean = rawClean.filter(inClean);
-        for (const at of [t.ms - INTERRUPT_MS, t.ms + INTERRUPT_MS]) {
+        // Each second trigger plays on a `?seek` page of its own, so the two are read side by side.
+        const seconds = await Promise.allSettled([t.ms - INTERRUPT_MS, t.ms + INTERRUPT_MS].map(async (at) => {
+          const to = Math.max(end, at) + length + SETTLE_MS;
+          return { at, to, ...(await run(repeatCause(upTo(t.k), t.cause, at), at - FRAME_MS, to)) };
+        }));
+        for (const second of seconds) {
+          // One that threw is told only now, when the other has closed its page.
+          if (second.status === "rejected") throw second.reason;
+          const { at, to, fs, raw } = second.value;
           const press = await control(t, end, at);
           // The rest of a press on the control belongs to the repeat that landed on it, not to every later repeat of the cause.
           const key = press ? `${t.k}:${round(press[0])},${round(press[1])}` : null;
@@ -177,15 +193,13 @@ const interrupt: KindRule = {
             if (rest === null) ctx.notes?.push(`interrupt: the run that presses the control at ${round(press[0])}, ${round(press[1])} at ${round(when)} ms has no frames to read, so its rest is not compared`);
             pressed.set(key, rest ?? {});
           }
-          const to = Math.max(end, at) + length + SETTLE_MS;
-          const { fs, raw } = await run(repeatCause(upTo(t.k), t.cause, at), at - FRAME_MS, to);
           for (const n of all) {
             const range = ranges.get(n)!;
             const cleanV = series(clean, n);
             const maxStep = Math.max(0, ...cleanV.slice(1).map((x, i) => Math.abs(x - cleanV[i]!)).filter(Number.isFinite));
             const rv = series(raw, n);
             const bound = JUMP_STEPS * maxStep + JUMP_RANGE * range;
-            const cut = (ms: number) => ctx.cuts.some((c) => c >= ms - FRAME_MS && c <= ms + 2 * FRAME_MS);
+            const cut = (ms: number) => cutAt(ctx.cuts, ms);
             const j = rv.findIndex((x, i) => i > 0 && !cut(raw[i - 1]!.ms) && Math.abs(x - rv[i - 1]!) > bound + 1e-9);
             if (j > 0) {
               out.push(`interrupt: ${n} jumps ${round(Math.abs(rv[j]! - rv[j - 1]!))} in one frame after the second trigger at ${round(at)} ms; its largest frame step without it is ${round(maxStep)}`);
@@ -202,7 +216,7 @@ const interrupt: KindRule = {
             const rest = v[v.length - 1]!;
             const own = [valueAt(frames, t.cause.startMs, n), valueAt(frames, end, n), toggles.get(t.k)![n] ?? Number.NaN];
             if (key) own.push(pressed.get(key)![n] ?? Number.NaN);
-            const tol = Math.max(floorOf(n), SAME_REST * range, 1e-6);
+            const tol = Math.max(unitFloor(units[n], range), SAME_REST * range, 1e-6);
             if (!own.some((x) => Math.abs(x - rest) <= tol)) {
               out.push(`interrupt: ${n} rests at ${round(rest)} after the second trigger at ${round(at)} ms, a state the page never rests at without it; a piece is stuck halfway`);
             }

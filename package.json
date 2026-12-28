@@ -1,6 +1,6 @@
 {
   "name": "motion-kit",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "One set of motion numbers for Motion, three.js and Blender.",
   "private": true,
   "type": "module",
@@ -30,6 +30,7 @@
     "bars/*/fonts/*",
     "bars/INDEX.md",
     "bars/moments.json",
+    "kinds/rules.md",
     "kinds/*/rules.md",
     "kinds/*/dials.json",
     "kinds/*/dial-set.json"

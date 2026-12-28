@@ -1,10 +1,15 @@
-import { TOLERANCE_FLOORS } from "../core/trace.ts";
+import { cutAt } from "./cuts.ts";
 import { causesOf } from "./causes.ts";
-import { FRAME_MS, openPage, replayInput, type Frame, type GatePage, type InputSamples } from "./harness.ts";
+import { openPage, replayInput, type ClockGap, type Frame, type GatePage, type InputSamples } from "./harness.ts";
+import { FRAME_MS, round, roundLengths } from "./numbers.ts";
 import { explainedBy, fitSlopes, NOTHING_EXPLAINED, objectOf, type ObjectRecord } from "./objects.ts";
 import { drawingsOf, stepPops, type StepPop } from "./poses.ts";
-import { series as seriesOf, stillEps, stillTol, unitFloor } from "./series.ts";
-import { inputChanges } from "./synthetic-input.ts";
+import { playedFrom } from "./live-run.ts";
+import type { LiveRun } from "./verdict.ts";
+import { badFrame, lastMoveMs, moves as movesAt, rangeOf, robustRange, series as seriesOf, stillEps, stillTol, unitFloor, valueIn, valueNames } from "./series.ts";
+import { gapPlan, type GapPlan } from "./gap-plan.ts";
+import { inputChanges, inputSpan } from "./synthetic-input.ts";
+import { unjudgedIn } from "./unseen.ts";
 
 /**
  * The checks on the gates themselves: a gate cannot pass on nothing, no sudden jumps, and the
@@ -16,7 +21,7 @@ import { inputChanges } from "./synthetic-input.ts";
  */
 
 /** The part of trace.json these checks read. */
-export type TraceChannels = { channels: { name: string }[] };
+type TraceChannels = { channels: { name: string }[] };
 
 /** Fails for each clock hook the page does not define. */
 export async function noHook(page: GatePage): Promise<string[]> {
@@ -36,9 +41,13 @@ export async function emptySelector(page: GatePage, selectors: string[]): Promis
 
 const recorded = (frames: Frame[]) => frames.filter((f) => Object.keys(f.values).length > 0);
 
-/** Fails when no frame holds a value: a gate that compares nothing cannot pass. */
+/** Fails when no frame holds a value, or no value changes in them: a gate that compares nothing cannot pass. */
 export function zeroFrames(frames: Frame[]): string[] {
-  return recorded(frames).length > 0 ? [] : [`zeroFrames: 0 of ${frames.length} frames hold a value`];
+  const rec = recorded(frames);
+  if (rec.length === 0) return [`zeroFrames: 0 of ${frames.length} frames hold a value`];
+  // A value that is not a number is for `values` to report.
+  const still = valueNames(rec).every((n) => new Set(rec.filter((f) => Object.hasOwn(f.values, n)).map((f) => f.values[n])).size === 1);
+  return still ? [`zeroFrames: no value changes in the ${frames.length} frames read, so there is no motion to judge`] : [];
 }
 
 /** Fails for each trace channel that a recorded frame lacks. Frames with no value at all are for `zeroFrames`. */
@@ -52,130 +61,150 @@ export function missingChannel(trace: TraceChannels, frames: Frame[]): string[] 
   return out;
 }
 
-/** suddenJumps looks closer at a frame step when the value moves at least this share of its whole range in it... */
-const JUMP_SHARE = 0.05;
 /**
- * ...or when the step moves more than this many times the larger frame step beside it (a long move hides a jump of
- * under JUMP_SHARE of its range, but the jump stands out from the steps beside it). A step jumps when it moves more
- * than this many times the step beside it. suddenJumps uses it to judge a step against the steps beside it, and
- * against the input's step in the same frame, and the live regrab rule to judge a press.
+ * A step stands out when it moves more than this many times the larger step beside it. suddenJumps judges flicks and the
+ * steps of a page's own clock by it, and a step against the input's step in the same frame; the live regrab rule judges
+ * a press by it.
  */
 export const JUMP_FACTOR = 2.5;
 
 /**
- * A page that moves a value in whole frames only (its seek ignores the part of a frame past the last whole one) shows
- * a hold and a jump at every frame boundary. The sub-steps cannot tell that from a snap, so a run of this many frames
- * in a row, each of which holds and then jumps, is the page's own clock, not a jump.
+ * A snap is a change with no time in it. So suddenJumps halves a frame step again and again and follows each half that
+ * still changes by more than SNAP_SHARE of the value's range (and its unit's floor): in a snap one half always does, down
+ * to SNAP_MS. Any motion with time in it loses its change on the way, however steep it is: a cube-root cusp, the middle of
+ * cubic-bezier(1,0,0,1), keeps 1% of the range only in windows wider than a millionth of the ease.
  */
-const WHOLE_FRAME_RUN = 4;
+const SNAP_SHARE = 0.01;
+const SNAP_MS = 1e-9;
+/** A frame step this close to the mean of the steps beside it, in shares of the smallest snap, holds no snap. Half is the bound. */
+const EVEN_SHARE = 0.4;
+/** How far the first step of a chase or an ease-out may be from what its next two steps lead back to, as a share of it. */
+const LEAD_SLACK = 0.03;
 
 /**
- * Every step that moves enough to examine is seeked again at this many even sub-steps, to tell a speed corner, an ease
- * or a fast tween from a jump. See SPANS for how the sub-steps are judged.
+ * A page that works its motion out in fixed steps (a physics step of 1/240 s, whole frames only) holds between them, so
+ * each step is a snap. What tells the page's clock is that the snaps come evenly, no farther apart than a frame, this many
+ * in a row, with the value still between them. Such a step is judged against the clock steps beside it.
  */
+const CLOCK_RUN = 4;
+/** How finely suddenJumps looks for the next step of a page's clock, in parts of a frame, and how exactly it places it, in ms. */
+const CLOCK_PROBES = 64;
+const CLOCK_MS = 1e-6;
+
+/** suddenJumps slides a window one frame long over a possible flick in this many parts of a frame. */
 const SUB_STEPS = 8;
 
 /**
- * The widths, in sub-steps, of the spans suddenJumps judges. A jump lands in one sub-step, but a tween of a few
- * milliseconds is a jump at 60 fps and can split over two to four adjacent sub-steps, which would clear each other as
- * neighbours. A span of w sub-steps may move at most JUMP_FACTOR times the larger of the two spans of the same width
- * beside it, so a jump stands out at the width it lands in. An ease or a speed corner changes gradually, so every span
- * of it has a neighbour of about the same size. The sub-steps are real: suddenJumps seeks SUB_STEPS of them on each side
- * of the step too, and a span may cross the frame edge, so a sharp ease or a spring is compared with its own next
- * sub-steps and not with the frame's average speed.
+ * A steep ease falls away beside its fastest step: the step beside it moves the same way, at least FALL_LEAST of it, and
+ * at least FALL_SLOPE times the step beyond. The eases of the jump sweep fall by 1.30 or more. Beside a flick there is a
+ * hold, a turn, or a steady move, whose next steps are all alike.
  */
-const SPANS = [1, 2, 4];
+const FALL_LEAST = 0.02;
+const FALL_SLOPE = 1.25;
+/** A flick is over in less than a frame: half of its window holds this share of the change, where a steady move holds half. */
+const FLICK_SHARE = 2 / 3;
+/**
+ * A flick on the steep part of an ease has sides that fall away too. But halve a window over it from two frames down to
+ * 1/16 of a frame (BEND_WINDOWS, in 1/BEND_STEPS of a frame), and the change it holds stops shrinking once the window is
+ * down to the flick, then shrinks again. An ease keeps ever less, give or take BEND_SLACK: it bends one way.
+ */
+const BEND_STEPS = 64;
+const BEND_WINDOWS = [2 * BEND_STEPS, BEND_STEPS, BEND_STEPS / 2, BEND_STEPS / 4, BEND_STEPS / 8, BEND_STEPS / 16];
+const BEND_SLACK = 0.02;
+
+/** The change over five windows in a row, the middle one the step in question. */
+type Five = readonly [number, number, number, number, number];
+
+/** Whether the step beside `step`, `near`, goes the same way and falls away from it as an ease does, to `far` beyond it. */
+const falls = (step: number, near: number, far: number) =>
+  Math.sign(near) === Math.sign(step) && Math.abs(near) >= FALL_LEAST * Math.abs(step) && Math.abs(near) >= FALL_SLOPE * Math.abs(far);
+
+/** Whether a step falls away beside it, on one side or both, as an ease does. */
+const fallsAway = ([farBefore, before, step, after, farAfter]: Five) => falls(step, before, farBefore) || falls(step, after, farAfter);
+
+type Read = (ms: number) => Promise<number>;
+/** The values at several times, in their order: the times not yet read cost a slow page one round trip together. */
+type ReadAll = (times: number[]) => Promise<number[]>;
+
+/** The end of the window of SNAP_MS inside (from, to] that still changes by more than `least` (the most, when several do), or null when the change has time in it. */
+async function snapIn(all: ReadAll, from: number, to: number, least: number): Promise<number | null> {
+  const [first, last] = (await all([from, to])) as [number, number];
+  // Each part that still changes, with the values at both its ends.
+  let parts: [lo: number, hi: number, atLo: number, atHi: number][] = [[from, to, first, last]];
+  while (parts.length > 0) {
+    if (parts[0]![1] - parts[0]![0] <= SNAP_MS) {
+      const sizes = parts.map(([, , atLo, atHi]) => Math.abs(atHi - atLo));
+      return parts[sizes.indexOf(Math.max(...sizes))]![1];
+    }
+    const mids = await all(parts.map(([lo, hi]) => (lo + hi) / 2));
+    const next: typeof parts = [];
+    parts.forEach(([lo, hi, atLo, atHi], k) => {
+      const [mid, v] = [(lo + hi) / 2, mids[k]!];
+      if (Math.abs(v - atLo) > least) next.push([lo, mid, atLo, v]);
+      if (Math.abs(atHi - v) > least) next.push([mid, hi, v, atHi]);
+    });
+    parts = next;
+  }
+  return null;
+}
 
 /**
- * The share of its frame step's change a span must carry to count as a jump. A measured value, such as the centre of
- * a cloud of grains that die one by one, can kink by a fraction of a pixel between sub-steps; next to a still or
- * kinked neighbour that tiny span stands out by ratio, though nothing on screen jumps. Every jump a viewer sees carries
- * far more of its frame: a hold, a jump and a hold carries all of it; a jump of half the speed inside a 100 px a frame
- * move carries 62.5 of 150.
+ * The page's own clock at a snap: the length of its step, and whether this step stands out from the clock steps beside
+ * it, by itself (`jumps`) or with one of its neighbours (`pair`); null when the snap is no clock step. `after` is the first time the value is past the snap.
  */
-const JUMP_CARRIES = 1 / 3;
-
-/**
- * A steep ease has a cusp: a power-law point |t|^a (0 < a < 1) where the speed has no bound and the value does not jump.
- * circInOut (Motion, GSAP, Penner) has a square root (a = 1/2) at its midpoint, and cubic-bezier(1,0,0,1), a plain CSS
- * ease, has a cube root (a = 1/3). The sub-steps at the cusp stand out from their neighbours by a ratio that grows as
- * the ease gets steeper (2.6 to 2.9 for the square root, 4.2 to 5.2 for the cube root), so no cap on the ratio can
- * tell a cusp from a jump. What tells them apart is the largest change in a window of the frame step as the window is
- * cut in half: a cusp's shrinks by about 2^-a (0.71 for a square root, 0.80 for a cube root, 0.82 for the start of
- * cubic-bezier(0,1,0,1)), a jump's keeps its size, since a jump lands in one window however narrow the window is (0.98
- * to 1.0 for a jump in a smooth move). The smallest jump that is examined at all, a third of a fast ramp's frame step,
- * goes 0.86 and then 0.92, since its smooth part shrinks and only that: that is the nearest a jump comes to a cusp.
- *
- * The frame step is read once at CUSP_FINE even sub-steps, and CUSP_EDGE sub-steps past each end of it, and the windows
- * slide over them (CUSP_WINDOWS sub-steps wide: 1/8, 1/16 and 1/32 of a frame); a window counts when it overlaps the
- * frame. Sliding makes the factor the same wherever in a sub-step the cusp falls: the largest single sub-step of each
- * grid would swing between 0.5 and 1.0 with the cusp's place, since the cell that holds the cusp's start can end at the
- * same time on three grids in a row. Reading past the frame's ends keeps a cusp in the last or first tenth of the frame
- * whole: an ease-out that leaves a hold at a vertical tangent late in the frame kept 1.0 at the first halving when the
- * read stopped at the frame's end.
- *
- * A step that stands out is a cusp, not a jump, when its largest window falls to at most CUSP_SHRINK of the one before at
- * both halvings (the second halving is 0.92 at the least for a jump, and 0.84 at the most for a cusp, so CUSP_SHRINK
- * sits between them).
- */
-const CUSP_SHRINK = 0.88;
-const CUSP_FINE = 256;
-const CUSP_WINDOWS = [CUSP_FINE / 8, CUSP_FINE / 16, CUSP_FINE / 32] as const;
-const CUSP_EDGE = CUSP_WINDOWS[0];
-
-/**
- * A tween of a few milliseconds shrinks as the sub-steps get finer too (by 0.5, once they are shorter than it is), so
- * the shrink alone would call a flick of 2 to 20 ms a cusp. What a cusp has and a tween does not is the unbounded speed.
- * A span as wide as the one that stood out, centred on the steepest fine sub-step of the read (where a cusp is), is
- * read at CUSP_ZOOM even sub-steps, and the largest change in a window of CUSP_ZOOM_WINDOWS[0] of them is compared with
- * the largest in a window of CUSP_ZOOM_WINDOWS[1]: the windows slide over the sub-steps, so it does not matter where in a
- * sub-step the cusp falls. A cusp |t|^a changes by 4^-a of the wider window in the narrow one: 0.40 to 0.67 measured for
- * the ease-outs and ease-ins that leave or reach a hold, or turn, at a vertical tangent, at 64 start phases a frame (the
- * jump sweep, test/jump-sweep.test.ts). Centring the span matters: the span that stood out could start just after a cusp at
- * the start of an ease-out, and then read the bounded speed after it (0.31). A tween has a bounded speed, so its narrow window holds about a quarter of the wide one (0.25),
- * and no more than 0.33 for a flick of 2 to 20 ms that leaves a hold on an ease-out. The speed has no bound when the
- * ratio is at least CUSP_REACH, which sits between 0.33 and 0.40.
- */
-const CUSP_ZOOM = 128;
-const CUSP_ZOOM_WINDOWS = [2, 8] as const;
-const CUSP_REACH = 0.36;
-
-/**
- * A cusp of unbounded speed where the value leaves a hold or reaches one is an ease-out or an ease-in at a vertical
- * tangent (cubic-bezier(0,1,0,1), circOut, circIn), and it passes: the value is still, within stillEps of its range,
- * for a frame up to the cusp and moving a frame after it, or for a frame from it and moving a frame before it, at both
- * ends and the middle (three points, so a value that goes out and comes back is not still). An ease-out keeps
- * moving past its cusp, and an ease-in was moving before it; a flick of 2 to 10 ms is back at rest a frame later, or was
- * at rest a frame before, so it is no ease (a flick of 20 ms lasts more than a frame and passes at 45 to 46 of 64
- * phases, a known limit). So does one where the value turns: it runs one way for a frame into the cusp and back
- * for a frame out of it, at both ends and the middle (out on circIn and back on circOut, a bounce). Any other step that the shrink calls a cusp, of unbounded speed or bounded, is a flick
- * unless it is the middle of a steep ease. A flick of 2 to
- * 20 ms carries its whole change in its own few milliseconds, with a hold or a steady move around it, and it may be shaped
- * on circInOut or cubic-bezier(1,0,0,1), whose midpoint is a true cusp. A steep ease's middle, a true cusp or the straight
- * middle of cubic-bezier(x1,0,1-x1,1) with x1 from 0.9 to 0.995 (often far narrower than a frame), is the top of one bell,
- * and the rest of the ease is spread over the frames around it in the bell's flanks. A step is the middle of a steep ease
- * when both of these hold:
- *
- * - Each frame step beside it moves the same way, at least CUSP_FLANK of the step, and at least CUSP_SLOPE times the step
- *   beyond it. The ease's flanks carry 0.115 to 0.59 of the step, at any range (a range of 10 unit floors, such as scale
- *   1 to 1.02 or opacity 0.9 to 1, moves a flank of a quarter of the unit floor), and fall away by 1.30 to 2.7 (1.30 is a
- *   square-root cusp's, circInOut at 1200 ms). The tail of a flick that spans three
- *   frames carries at most 0.0063 of the step, beside a flick that comes from or goes to a hold a step moves 0, and beside
- *   a tween inside a steady move the step beyond moves as much (1.0 to 1.07).
- * - It bends smoothly from its middle into its flanks. A window that slides over the three frames (CUSP_ROW even
- *   sub-steps a frame) is halved from two frames to 1/16 of a frame (CUSP_BELL, in sub-steps), and each halving keeps no
- *   more of the change than the halving before it, give or take CUSP_BEND. The ease keeps less at each narrower halving
- *   (0.73 to 0.84 at the first, 0.51 to 0.76 at the last; at least 0.0002 less each time on an exact bezier or a library
- *   ease, and 0.00003 more at x1 = 0.999 on Motion's cubicBezier solver, which stops after 12 halvings). A tween on the
- *   flank or the top of a fast ease holds its size once the window covers it, so a halving keeps more than the one before
- *   (0.1 to 0.3 more for the tweens of 2 to 10 ms in the tests). The window reaches into the frames beside the step, so an
- *   ease frame next to a tween fails the bend too, and the failure line may name that frame instead of the tween's.
- */
-const CUSP_SLOPE = 1.25;
-const CUSP_FLANK = 0.02;
-const CUSP_ROW = 64;
-const CUSP_BELL = [2 * CUSP_ROW, CUSP_ROW, CUSP_ROW / 2, CUSP_ROW / 4, CUSP_ROW / 8, CUSP_ROW / 16] as const;
-const CUSP_BEND = 0.02;
+async function clockStep(at: Read, all: ReadAll, after: number, endMs: number): Promise<{ ms: number; jumps: boolean; pair: boolean } | null> {
+  // The hold on one side of the snap ends at the next clock step.
+  const holdFrom = async (start: number, way: 1 | -1): Promise<number | null> => {
+    const held = await at(start);
+    for (let k = 1; k <= CLOCK_PROBES + 1; k++) {
+      const probe = (k * FRAME_MS) / CLOCK_PROBES;
+      if ((await at(start + way * probe)) === held) continue;
+      let [lo, hi] = [probe - FRAME_MS / CLOCK_PROBES, probe];
+      while (hi - lo > CLOCK_MS) {
+        const mid = (lo + hi) / 2;
+        if ((await at(start + way * mid)) === held) lo = mid;
+        else hi = mid;
+      }
+      return hi <= FRAME_MS + 10 * CLOCK_MS && lo > 0 ? hi : null;
+    }
+    return null;
+  };
+  for (const ms of [await holdFrom(after, 1), await holdFrom(after - 2 * SNAP_MS, -1)]) {
+    if (ms === null) continue;
+    // The value in the k-th hold from the snap on, or null when it moves in that hold.
+    const holds = new Map<number, number | null>();
+    const holdAt = async (k: number) => {
+      if (!holds.has(k)) {
+        const [a, b, c] = await all([after + (k + 0.02) * ms, after + (k + 0.5) * ms, after + (k + 0.98) * ms]);
+        holds.set(k, a === b && b === c ? b! : null);
+      }
+      return holds.get(k)!;
+    };
+    const stepAt = async (k: number) => {
+      const [a, b] = [await holdAt(k - 1), await holdAt(k)];
+      return a === null || b === null ? null : b - a;
+    };
+    let run = 1;
+    for (const way of [1, -1]) for (let k = way; Math.abs(k) < CLOCK_RUN && (await stepAt(k)); k += way) run++;
+    if (run < CLOCK_RUN) continue;
+    const steps = new Map<number, number>();
+    for (const k of [-3, -2, -1, 0, 1, 2, 3]) steps.set(k, (await stepAt(k)) ?? 0);
+    const by = (k: number) => steps.get(k)!;
+    const five: Five = [by(-2), by(-1), by(0), by(1), by(2)];
+    const [near0, step, near1] = [by(-1), by(0), by(1)].map(Math.abs) as [number, number, number];
+    // Two clock steps in a row, `k` and the next, that stand out together: a lurch that takes two steps, unless its sides fall
+    // away as an ease's do, or a glitch out and back, when the path goes on after it as it went before (a bounce does not).
+    const lurch = (k: number) => {
+      // The step after the two must be whole inside the read: past its end the value only looks still.
+      if (after + (k + 3) * ms > endMs + CLOCK_MS) return false;
+      const [a, b, prior, next] = [by(k), by(k + 1), by(k - 1), by(k + 2)];
+      if (Math.min(Math.abs(a), Math.abs(b)) <= JUMP_FACTOR * Math.max(Math.abs(prior), Math.abs(next))) return false;
+      return Math.sign(a) === Math.sign(b) ? !(falls(a, prior, by(k - 2)) || falls(b, next, by(k + 3))) : Math.sign(prior) === Math.sign(next);
+    };
+    return { ms, jumps: step > JUMP_FACTOR * Math.max(near0, near1) && !fallsAway(five), pair: lurch(-1) || lurch(0) };
+  }
+  return null;
+}
 
 /**
  * The input's step over the frame after `ms`, in px: the farther the pointer moves along either axis, or the scroll
@@ -199,16 +228,11 @@ function inputPace(input: InputSamples | null): (ms: number) => number {
 }
 
 /**
- * Seeks every frame step where a value moves at least JUMP_SHARE of its range, or more than JUMP_FACTOR times the
- * larger frame step beside it, and the SUB_STEPS even sub-steps before and after it, and fails each value with a step
- * in which a span of 1, 2 or 4 sub-steps (SPANS) moves more than JUMP_FACTOR times the larger of the two spans of the
- * same width beside it, and carries at least JUMP_CARRIES of the step's change. A span counts when it overlaps the
- * step's own sub-steps, and may cross the frame edge. Seek times are held inside [0, spanMs]; a neighbour that falls
- * outside holds still, so it moves 0. Every such step is measured: a jump hidden in a fast move changes the step by
- * about what a smooth move would, and only the spans show it. A step that is too small to see (at most the value's
- * unit floor, TOLERANCE_FLOORS) is not examined, and a value whose whole range is within its unit floor is still and is
- * not judged. A NaN frame fails its value; a sub-step that is NaN fails its step. A speed corner or an ease changes
- * gradually and passes. A cut in `cuts` (ms) exempts the steps within one frame of it. With `input`, the step in which
+ * Fails each value with a snap or a flick in a frame step, over the frames from 0 to spanMs. A snap (snapIn) is a change
+ * with no time in it; one that is a step of the page's own clock (clockStep) fails only when it stands out from the clock
+ * steps beside it. A flick is a change over in less than a frame that stands out from the frames around it. A step that is too small to see (at
+ * most the value's unit floor, TOLERANCE_FLOORS, or SNAP_SHARE of its range) is not examined, and a value whose whole range is within its unit floor
+ * is still and is not judged. A NaN frame fails its value. A value that appears after the first frame is judged from there on. A cut in `cuts` (ms) exempts the steps into and out of its frame (cutAt). With `input`, the step in which
  * a press lands (a pointer's first sample, or a press after a lift) or a scroll burst starts is exempt: the page answers
  * the input's start with a response that is out of proportion to the input's step, a thumb that jumps to the press, a
  * grab that tilts a body, a toast that shows on the first scroll tick, and the input has no pace yet to compare it
@@ -225,18 +249,9 @@ function inputPace(input: InputSamples | null): (ms: number) => number {
  *
  * `known` is the page's frames over the span (0 to spanMs, one frame a step) when the caller has them already.
  *
- * `members` are the membership steps of the checked extents (kind-gate.ts checkedExtents), by value: the frame steps,
- * by the frame's time in whole microseconds, where a part of the extent comes back or goes gone, with how far the edge
- * moved in that step over the parts drawn in both frames. The edge of the union jumps there because who is in it
- * changed, not because a body moved, so such a step is judged on that change instead of its own: a step whose change
- * over the parts drawn in both frames is under JUMP_SHARE of the value's range is exempt, with its sub-steps (the edge
- * of the parts that stay changes speed where the holder changes, so the steps beside it are no measure). A part that
- * jumps while it stays drawn by JUMP_SHARE of the range or more is in that change, so it is still a jump.
- *
- * A page that moves a value in whole frames only (WHOLE_FRAME_RUN) shows a hold and a jump at every frame: the gate
- * cannot read between its frames, so that run of steps is left out and one line goes to `notes`.
+ * A page whose clock is whole frames gets one line in `notes`: the gate cannot read between its frames.
  */
-export async function suddenJumps(page: GatePage, channels: string[], cuts: number[], spanMs = 3000, input: InputSamples | null = null, stepped: string[] = [], scrolled = false, notes: string[] = [], known?: Frame[], members: Map<string, Map<number, number>> = new Map()): Promise<string[]> {
+export async function suddenJumps(page: GatePage, channels: string[], cuts: number[], spanMs = 3000, input: InputSamples | null = null, stepped: string[] = [], scrolled = false, notes: string[] = [], known?: Frame[]): Promise<string[]> {
   const moves = input?.kind === "pointer" ? inputChanges(input, { flags: false, end: false }) : [];
   const paceAt = inputPace(input);
   const dt = FRAME_MS;
@@ -246,27 +261,36 @@ export async function suddenJumps(page: GatePage, channels: string[], cuts: numb
   // A stepped value jumps between its drawings on purpose: it is judged at its drawing rate instead.
   const state = await page.state();
   for (const name of channels.filter((n) => stepped.includes(n))) {
-    const skip = (t: number) => cuts.some((c) => c >= t - dt && c <= t + 2 * dt) || moves.some((m) => m > t + 1e-6 && m <= t + dt + 1e-6);
+    const skip = (t: number) => cutAt(cuts, t) || moves.some((m) => m > t + 1e-6 && m <= t + dt + 1e-6);
     const pop = (await drawingJumps(page, name, state.objects ?? {}, spanMs, state.units[name], scrolled, skip))[0];
     if (pop) out.push(`suddenJumps: ${name} jumps ${roundLengths(pop.lengths)} object lengths in the drawing at ${round(pop.atMs)} ms, ${POP_WORDS[pop.kind]}; no cut marks it`);
   }
   channels = channels.filter((n) => !stepped.includes(n));
   const frames = known ?? (await page.frames(0, spanMs, dt));
-  // Seeks are cached by time for each value, so neighbouring steps share the sub-steps between them.
-  const seen = new Map<string, Map<string, number>>();
-  const valueAt = async (ms: number, name: string) => {
-    const at = Math.min(Math.max(ms, 0), spanMs);
-    const cache = seen.get(name) ?? seen.set(name, new Map()).get(name)!;
-    const key = at.toFixed(6);
-    const hit = cache.get(key);
-    if (hit !== undefined) return hit;
-    await page.seek(at);
-    const v = (await page.state()).values[name] ?? Number.NaN;
-    cache.set(key, v);
-    return v;
+  // Reads are cached by time, so neighbouring steps, and values that move together, share the sub-steps between them. The
+  // key is the time in parts of 1e-10 ms, and the times not yet read go to the page together (framesAt).
+  const keyOf = (ms: number) => Math.round(ms * 1e10);
+  const seen = new Map<number, Record<string, number>>(frames.map((f) => [keyOf(f.ms), f.values]));
+  const valuesAt = async (times: number[], name: string): Promise<number[]> => {
+    const inside = times.map((ms) => Math.min(Math.max(ms, 0), spanMs));
+    const keys = inside.map(keyOf);
+    const missing = new Map<number, number>();
+    keys.forEach((key, k) => {
+      if (!seen.has(key) && !missing.has(key)) missing.set(key, inside[k]!);
+    });
+    if (missing.size > 0) {
+      const read = await page.framesAt([...missing.values()]);
+      [...missing.keys()].forEach((key, k) => seen.set(key, read[k]!.values));
+    }
+    return keys.map((key) => valueIn(seen.get(key)!, name) ?? opens.get(name) ?? Number.NaN);
   };
+  /** A value that the page reports only later (a toast's) reads as its first number until then: it may come up anywhere, and is judged from there. */
+  const opens = new Map<string, number>();
   for (const name of channels) {
-    const vs = frames.map((f) => f.values[name]);
+    const reads = frames.map((f) => valueIn(f.values, name));
+    const first = reads.findIndex((v) => v !== undefined);
+    if (first > 0) opens.set(name, reads[first]!);
+    const vs = reads.map((v, i) => (i < first ? opens.get(name) : v));
     if (vs.length < 2 || vs.some((v) => v === undefined)) continue;
     const series = vs as number[];
     const bad = series.findIndex((v) => !Number.isFinite(v));
@@ -278,10 +302,8 @@ export async function suddenJumps(page: GatePage, channels: string[], cuts: numb
     const range = high - low;
     // A value whose whole range is within its unit floor is still, and so is one with no unit that is only rounding.
     const unit = state.units[name];
-    if (!(range > (unit !== undefined && Object.hasOwn(TOLERANCE_FLOORS, unit) ? unitFloor(unit, range) : 1e-9 * Math.max(1, Math.abs(low), Math.abs(high))))) continue;
+    if (!movesAt(series, unit)) continue;
     const floor = unitFloor(unit, range);
-    // The frames are already read: they fill the cache at their own times.
-    for (const f of frames) (seen.get(name) ?? seen.set(name, new Map()).get(name)!).set(f.ms.toFixed(6), f.values[name]!);
     // How far this value moves for each px the input moves, in each frame step where both move and the value moves visibly.
     const gains = new Map<number, number>();
     for (let i = 0; i + 1 < series.length; i++) {
@@ -289,149 +311,117 @@ export async function suddenJumps(page: GatePage, channels: string[], cuts: numb
       if (pace > 0 && step > floor) gains.set(i, step / pace);
     }
     // A step keeps the input's pace when the value moves no more than JUMP_FACTOR times as far per px of the input as
-    // it does in the lowest-but-one of the other frames where both move. A value the input does not move has no gain
+    // it does in the middle one of the other frames where both move (the lower of the two middle ones). A value the input does not move has no gain
     // to keep, and one frame is no reference.
     const follows = (i: number) => {
       const own = gains.get(i);
+      if (own === undefined) return false;
       const others = [...gains].filter(([k]) => k !== i).map(([, g]) => g).sort((a, b) => a - b);
-      return own !== undefined && others.length > 0 && own <= JUMP_FACTOR * others[Math.floor((others.length - 1) / 2)]!;
+      return others.length > 0 && own <= JUMP_FACTOR * others[Math.floor((others.length - 1) / 2)]!;
     };
-    // A frame step that a cut, the start of the input or the input's pace explains is not judged, and nor are its
-    // sub-steps when a neighbour is judged: a value that follows a scroll tick lands the tick's whole response in the
-    // last sub-step of its frame.
-    // A step where a part of a checked extent comes back or goes gone is judged on the change of the parts drawn in both frames.
-    const steps = members.get(name);
-    const commonAt = (k: number) => steps?.get(Math.round(frames[k]!.ms * 1000));
-    const beside = (k: number) => Math.max(k > 0 ? Math.abs(series[k]! - series[k - 1]!) : 0, k + 2 < series.length ? Math.abs(series[k + 2]! - series[k + 1]!) : 0);
-    const memberExempt = (k: number) => {
-      const common = commonAt(k);
-      return common !== undefined && Math.abs(common) < JUMP_SHARE * range;
-    };
+    // A frame step that a cut, the start of the input or the input's pace explains is not judged.
     const exempt = (k: number) =>
-      k >= 0 && k + 1 < series.length && (cuts.some((c) => c >= frames[k]!.ms - dt && c <= frames[k]!.ms + 2 * dt) || starts.some((m) => m > frames[k]!.ms + 1e-6 && m <= frames[k]!.ms + dt + 1e-6) || follows(k) || memberExempt(k));
-    const found: { i: number; line: string; held: boolean }[] = [];
+      k >= 0 && k + 1 < series.length && (cutAt(cuts, frames[k]!.ms) || starts.some((m) => m > frames[k]!.ms + 1e-6 && m <= frames[k]!.ms + dt + 1e-6) || follows(k));
+    const all: ReadAll = (times) => valuesAt(times, name);
+    // One time already read is answered without the arrays of a batch: the search for a page's clock reads thousands.
+    const at: Read = async (ms) => seen.get(keyOf(Math.min(Math.max(ms, 0), spanMs)))?.[name] ?? (await all([ms]))[0]!;
+    // The smallest change that counts as a snap. One wild frame, at a cut say, may not make the range so wide that a snap
+    // elsewhere is a small share of it.
+    const least = Math.max(floor, SNAP_SHARE * robustRange(series));
+    const stepAt = (k: number) => (k >= 0 && k + 1 < series.length ? series[k + 1]! - series[k]! : 0);
+    /** The value every 1/BEND_STEPS of a frame, from the frame before step `i` to the frame after it. */
+    const closeUp = (i: number) => all(Array.from({ length: 3 * BEND_STEPS + 1 }, (_, k) => frames[i]!.ms + ((k - BEND_STEPS) * dt) / BEND_STEPS));
+    const bends = async (i: number) => {
+      const row = await closeUp(i);
+      // How far the value travels the way the step goes, so a turn beside it does not count, nor does a neighbour that is exempt.
+      const way = Math.sign(stepAt(i));
+      const travelled = row.map(() => 0);
+      const counts = [-1, 0, 1].map((k) => k === 0 || !exempt(i + k));
+      for (let j = 1; j < row.length; j++) travelled[j] = travelled[j - 1]! + (counts[Math.floor((j - 1) / BEND_STEPS)] ? Math.max(0, way * (row[j]! - row[j - 1]!)) : 0);
+      const holds = BEND_WINDOWS.map((w) => {
+        let most = Number.NEGATIVE_INFINITY;
+        for (let j = w; j < travelled.length; j++) most = Math.max(most, travelled[j]! - travelled[j - w]!);
+        return most;
+      });
+      const kept = holds.slice(1).map((v, k) => v / holds[k]!);
+      // A window over a flick holds the flick and the steady part, which halves with it: what does not halve is the flick, and
+      // one too small to see (a corner where one part takes over an edge from another) is none.
+      const flick = Math.max(...holds.slice(1).map((v, k) => 2 * v - holds[k]!));
+      return flick > least && kept.some((v, k) => k > 0 && v > kept[k - 1]! + BEND_SLACK);
+    };
+    const holdsBetween = async (i: number) => {
+      const row = await closeUp(i);
+      return row.filter((v, j) => j > 0 && v === row[j - 1]).length > row.length / 2;
+    };
+    // A page that works in frames shows the first step of a move whole: a chase whose target changes on a timer, or an ease
+    // that answers a press on the next frame. It is no snap when the value was still and the step is what the next two lead
+    // back to (each is as many times the next as the one after it), within LEAD_SLACK. After a press or a scroll burst
+    // starts, the answer may hold two frames of its ease, or be the first step of one that speeds up.
+    const begins = (i: number) => {
+      const [own, next, later] = [i, i + 1, i + 2].map((k) => Math.sign(stepAt(i)) * stepAt(k)) as [number, number, number];
+      if (Math.abs(stepAt(i - 1)) > floor || next <= 0) return false;
+      const pressed = starts.some((m) => m > frames[i]!.ms - dt + 1e-6 && m <= frames[i]!.ms + 1e-6);
+      if (pressed && own <= next) return true;
+      if (later <= 0) return false;
+      const back = next / later;
+      return pressed ? own <= next * back * (1 + back) + floor : Math.abs(own - next * back) <= LEAD_SLACK * own;
+    };
+    // A flick is a change that takes less time than a frame, but some: the frame-long window it fills, wherever that falls
+    // against the frames, stands out from the windows beside it.
+    const flicks = async (i: number) => {
+      const size = (k: number) => Math.abs(stepAt(k));
+      if ([i - 1, i + 1].some((k) => !exempt(k) && size(k) > size(i))) return false;
+      // A flick falls in one frame step or across two: the pair that holds it must outdo the steps around the pair.
+      const pair = size(i - 1) > size(i + 1) ? i - 1 : i;
+      if (size(pair) + size(pair + 1) <= JUMP_FACTOR * Math.max(size(pair - 1), size(pair + 2))) return false;
+      const over = async (j: number) => (await at(frames[i]!.ms + dt + (j * dt) / SUB_STEPS)) - (await at(frames[i]!.ms + (j * dt) / SUB_STEPS));
+      const sizes = new Map<number, number>();
+      const [first, last] = [exempt(i - 1) ? 0 : -SUB_STEPS, exempt(i + 1) ? 0 : SUB_STEPS];
+      const windows = Array.from({ length: last - first + 1 }, (_, k) => first + k);
+      const ends = await all(windows.flatMap((j) => [frames[i]!.ms + dt + (j * dt) / SUB_STEPS, frames[i]!.ms + (j * dt) / SUB_STEPS]));
+      windows.forEach((j, k) => sizes.set(j, Math.abs(ends[2 * k]! - ends[2 * k + 1]!)));
+      // Every window that holds the whole flick is as large: the middle one has it in its middle.
+      const most = Math.max(...sizes.values());
+      const largest = [...sizes].filter(([, v]) => v >= most - 1e-6 * range).map(([j]) => j);
+      const mid = largest[Math.floor(largest.length / 2)]!;
+      // On the steep part of an ease the frames beside a flick are fast too, so its size against them says nothing and the
+      // bend decides. A page that holds between fixed steps bends at each step, so there it must stand out as well.
+      const falls = fallsAway([await over(mid - 2 * SUB_STEPS), await over(mid - SUB_STEPS), await over(mid), await over(mid + SUB_STEPS), await over(mid + 2 * SUB_STEPS)]);
+      const bent = falls && (await bends(i));
+      if (falls && (!bent || !(await holdsBetween(i)))) return bent;
+      const half: number[] = [];
+      for (let j = mid; j <= mid + SUB_STEPS / 2; j++) half.push(Math.abs((await at(frames[i]!.ms + ((j + SUB_STEPS / 2) * dt) / SUB_STEPS)) - (await at(frames[i]!.ms + (j * dt) / SUB_STEPS))));
+      if (Math.max(...half) < FLICK_SHARE * most) return false;
+      const travel = async (from: number) => {
+        let sum = 0;
+        for (let j = from; j < from + SUB_STEPS; j++) sum += Math.abs((await at(frames[i]!.ms + ((j + 1) * dt) / SUB_STEPS)) - (await at(frames[i]!.ms + (j * dt) / SUB_STEPS)));
+        return sum;
+      };
+      return most > JUMP_FACTOR * Math.max(await travel(mid - SUB_STEPS), await travel(mid + SUB_STEPS));
+    };
+    // A snap makes its step stand out from the steps beside it by its whole size, or by half when the next step holds a snap
+    // too. So a step within EVEN_SHARE of `least` of the mean of the steps one away, and of those two away, holds none, and
+    // needs no closer look, which would cost a slow page several renders a frame. A steep ease bends enough to hide a snap
+    // from the means, so there, where the steps differ by more than the smallest snap, every step gets the closer look.
+    const even = (i: number) =>
+      [i - 2, i - 1, i + 1, i + 2].every((k) => k >= 0 && k + 1 < series.length && !exempt(k) && Math.abs(stepAt(k) - stepAt(i)) <= least) &&
+      [1, 2].every((k) => Math.abs(stepAt(i) - (stepAt(i - k) + stepAt(i + k)) / 2) < EVEN_SHARE * least);
+    let wholeFrames = 0;
+    let line: string | null = null;
     for (let i = 0; i + 1 < series.length; i++) {
       const t = frames[i]!.ms;
-      const d1 = series[i + 1]! - series[i]!;
-      if (Math.abs(d1) <= floor) continue;
-      const next = beside(i);
-      if (Math.abs(d1) < JUMP_SHARE * range && !(Math.abs(d1) > JUMP_FACTOR * next)) continue;
-      if (exempt(i)) continue;
-      // A jump stands out from the spans beside it at the width it lands in; an ease or a corner changes gradually.
-      // The row holds 3 * n sub-steps: the step's own, and the real ones before and after it. `ratio` is the largest
-      // that a span of 1, 2 or 4 sub-steps of SUB_STEPS (the same widths of time at n) that carries JUMP_CARRIES of the
-      // step shows against the larger of the two spans of its width beside it; a NaN sub-step fails the step.
-      const read = async (n: number, leaveOut = true) => {
-        const marks: number[] = [];
-        for (let j = -n; j <= 2 * n; j++) marks.push(await valueAt(t + (dt * j) / n, name));
-        const row = marks.slice(1).map((v, j) => Math.abs(v - marks[j]!));
-        if (leaveOut) for (const [k, frame] of [[0, i - 1], [2 * n, i + 1]] as const) if (exempt(frame)) row.fill(0, k, k + n);
-        const span = (from: number, w: number) => row.slice(from, from + w).reduce((a, b) => a + b, 0);
-        let ratio = 0;
-        let best = { at: n, w: 1 };
-        for (const w of SPANS.map((w) => (w * n) / SUB_STEPS)) {
-          for (let at = n - (w - 1); at < 2 * n; at++) {
-            const [own, beside] = [span(at, w), Math.max(span(at - w, w), span(at + w, w))];
-            const r = beside === 0 ? Number.POSITIVE_INFINITY : own / beside;
-            if (own >= JUMP_CARRIES * Math.abs(d1) && r > ratio) [ratio, best] = [r, { at, w }];
-          }
-        }
-        return { marks, nan: row.some(Number.isNaN), ratio, best };
-      };
-      const { marks, nan, ratio, best } = await read(SUB_STEPS);
-      if (!nan && !(ratio > JUMP_FACTOR)) continue;
-      if (!nan) {
-        // Leaving the excused frame's sub-steps out can make a speed corner stand out (a value that followed the hand at
-        // a steady speed and stops dead the frame after): with them counted it does not, and it is no jump. The sub-steps
-        // are cached, so this reads nothing more.
-        const counted = await read(SUB_STEPS, false);
-        if (!counted.nan && !(counted.ratio > JUMP_FACTOR)) continue;
-        // However much it stands out, a cusp's largest window shrinks as the window is cut in half, and a jump's keeps its
-        // size. The read runs CUSP_EDGE past each end of the frame, so a cusp at the frame's edge is read whole, and a window
-        // counts when it overlaps the frame. One seek at a time: a read moves the page.
-        const fine: number[] = [];
-        for (let j = -CUSP_EDGE; j <= CUSP_FINE + CUSP_EDGE; j++) fine.push(await valueAt(t + (dt * j) / CUSP_FINE, name));
-        const widest = (w: number) => {
-          let most = 0;
-          for (let k = Math.max(0, CUSP_EDGE - w + 1); k < CUSP_EDGE + CUSP_FINE && k + w < fine.length; k++) most = Math.max(most, Math.abs(fine[k + w]! - fine[k]!));
-          return most;
-        };
-        const sizes = CUSP_WINDOWS.map(widest);
-        const cusp = fine.every(Number.isFinite) && sizes[1]! <= sizes[0]! * CUSP_SHRINK && sizes[2]! <= sizes[1]! * CUSP_SHRINK;
-        if (cusp) {
-          // The span that stood out, as wide as it was, centred on the steepest fine sub-step in the frame (where a cusp
-          // is), read at CUSP_ZOOM even sub-steps: a narrow window against a window four times as wide.
-          let top = 0;
-          for (let k = 0; k + 1 < fine.length; k++) if (Math.abs(fine[k + 1]! - fine[k]!) > Math.abs(fine[top + 1]! - fine[top]!)) top = k;
-          const at = (k: number) => t + (dt * (k - CUSP_EDGE)) / CUSP_FINE;
-          const mid = at(top + 0.5);
-          const half = (dt * best.w) / SUB_STEPS / 2;
-          const zoom: number[] = [];
-          for (let j = 0; j <= CUSP_ZOOM; j++) zoom.push(await valueAt(mid - half + (2 * half * j) / CUSP_ZOOM, name));
-          const widest = (k: number) => Math.max(...zoom.slice(k).map((v, j) => Math.abs(v - zoom[j]!)));
-          const [narrow, wide] = [widest(CUSP_ZOOM_WINDOWS[0]), widest(CUSP_ZOOM_WINDOWS[1])];
-          const pure = zoom.every(Number.isFinite) && wide > 0 && narrow / wide >= CUSP_REACH;
-          // A cusp of unbounded speed where the value leaves a hold, or reaches one: still for a frame up to the cusp, or
-          // for a frame from it, read at both ends and the middle. The cusp lies in the steepest fine sub-step or at its
-          // edge, so the hold may end where that sub-step starts or where the one before it starts (or start where that
-          // sub-step ends or where the one after it ends). The sub-step may lie past the frame's edge: a cusp at the very
-          // end of the frame before moves this frame's step most.
-          const eps = stillEps(range);
-          const holds = async (from: number) => {
-            const [a, b, c] = [await valueAt(from, name), await valueAt(from + dt / 2, name), await valueAt(from + dt, name)];
-            return Math.abs(a - b) <= eps && Math.abs(b - c) <= eps;
-          };
-          // Or it turns there: the value runs one way for a frame into the cusp and back for a frame out of it (out on circIn
-          // and back on circOut, a bounce at a vertical tangent), read at both ends and the middle of each frame.
-          const turns = async (ms: number) => {
-            const [a, b, c, d, e] = [ms - dt, ms - dt / 2, ms, ms + dt / 2, ms + dt];
-            const [va, vb, vc, vd, ve] = [await valueAt(a, name), await valueAt(b, name), await valueAt(c, name), await valueAt(d, name), await valueAt(e, name)];
-            return (vb - va) * (vc - vb) > 0 && (ve - vd) * (vd - vc) > 0 && (vc - vb) * (vd - vc) < 0;
-          };
-          // The hold must also end the move there: a cusp that leaves a hold is still moving a frame past it (a flick of a
-          // few ms is back at rest one frame later, so it leaves one hold and reaches another), and a cusp that reaches a
-          // hold was moving a frame before it.
-          const leaves = async () => ((await holds(at(top) - dt)) || (await holds(at(top - 1) - dt))) && !(await holds(at(top + 1) + dt));
-          const reaches = async () => ((await holds(at(top + 1))) || (await holds(at(top + 2)))) && !(await holds(at(top) - 2 * dt));
-          const edge = async () => (await leaves()) || (await reaches()) || (await turns(at(top))) || (await turns(at(top + 1)));
-          if (pure && (await edge())) continue;
-          // Otherwise a cusp or a bounded speed is the middle of a steep ease only when it tops one bell: each frame step
-          // beside it moves the same way, at least CUSP_FLANK of the step and CUSP_SLOPE times the step beyond it. Only
-          // then is the row read.
-          const stepAt = (k: number) => (k >= 0 && k + 1 < series.length ? series[k + 1]! - series[k]! : 0);
-          const falls = (near: number, far: number) => Math.sign(stepAt(near)) === Math.sign(d1) && Math.abs(stepAt(near)) >= CUSP_FLANK * Math.abs(d1) && Math.abs(stepAt(near)) >= CUSP_SLOPE * Math.abs(stepAt(far));
-          if (falls(i - 1, i - 2) && falls(i + 1, i + 2)) {
-            // ...and it bends smoothly from its middle into its flanks: as a window that slides over the three frames
-            // is halved from two frames to 1/16 of a frame, each halving keeps no more of the change than the one before it.
-            const row: number[] = [];
-            for (let j = -CUSP_ROW; j <= 2 * CUSP_ROW; j++) row.push(await valueAt(t + (dt * j) / CUSP_ROW, name));
-            const across = (w: number) => Math.max(...row.slice(w).map((v, j) => Math.abs(v - row[j]!)));
-            const spans = CUSP_BELL.map(across);
-            const kept = spans.slice(1).map((v, k) => v / spans[k]!);
-            if (row.every(Number.isFinite) && kept.every((v, k) => k === 0 || v <= kept[k - 1]! + CUSP_BEND)) continue;
-          }
-        }
-      }
-      const d2 = marks[SUB_STEPS + SUB_STEPS / 2]! - series[i]!;
-      // Held through the whole frame, then the whole step at its end: a page that moves in whole frames only.
-      const held = marks.slice(SUB_STEPS, 2 * SUB_STEPS).every((v) => Math.abs(v - series[i]!) <= 1e-9 * range);
-      found.push({ i, held, line: `suddenJumps: ${name} moves ${round(d1)} in the frame after ${round(t)} ms, and ${round(d2)} in its first half; no cut marks it` });
+      if (Math.abs(stepAt(i)) <= least || exempt(i) || begins(i) || even(i)) continue;
+      const snap = await snapIn(all, t, frames[i + 1]!.ms, least);
+      const clock = snap === null ? null : await clockStep(at, all, snap, spanMs);
+      if (clock !== null && Math.abs(clock.ms - dt) <= 10 * CLOCK_MS) wholeFrames++;
+      // One line a value: after it, a step is read only for the whole frames the note counts.
+      if (line !== null) continue;
+      // Where the input moves, the steps beside may be its own, so two lurches in a row do not excuse each other.
+      const jumps = snap === null ? await flicks(i) : clock === null || clock.jumps || clock.pair;
+      if (jumps) line = `suddenJumps: ${name} moves ${round(stepAt(i))} in the frame after ${round(t)} ms, and ${round((await at(t + dt / 2)) - series[i]!)} in its first half; no cut marks it`;
     }
-    // A run of WHOLE_FRAME_RUN frames in a row, each held and then jumping, is the page's clock.
-    const whole = new Set<number>();
-    let run: number[] = [];
-    const flush = () => {
-      if (run.length >= WHOLE_FRAME_RUN) for (const i of run) whole.add(i);
-      run = [];
-    };
-    for (const f of found) {
-      if (!(f.held && (run.length === 0 || f.i === run[run.length - 1]! + 1))) flush();
-      if (f.held) run.push(f.i);
-    }
-    flush();
-    if (whole.size > 0) notes.push(`note: suddenJumps cannot read ${name} between frames: the page moves it in whole frames only (${whole.size} frames), so those steps are not judged`);
-    const rest = found.filter((f) => !whole.has(f.i));
-    if (rest.length > 0) out.push(rest[0]!.line);
+    if (wholeFrames > 0) notes.push(`note: suddenJumps cannot read ${name} between frames: the page moves it in whole frames only (${wholeFrames} frames), so those steps are judged against the frame steps beside them`);
+    if (line !== null) out.push(line);
   }
   return out;
 }
@@ -440,7 +430,7 @@ export async function suddenJumps(page: GatePage, channels: string[], cuts: numb
 const POP_WORDS: Record<StepPop["kind"], string> = { spike: "a spike", teleport: "a teleport between two rests", outAndBack: "a teleport out and back" };
 
 /** A stepped value is read this much past the span, so the drawings around its last step there are whole. */
-export const MOVE_READ_AHEAD_MS = 4000;
+const MOVE_READ_AHEAD_MS = 4000;
 
 /**
  * The pops of stepped value `name` (poses.ts `stepPops`), from its raw frames and the raw boxes of the object that
@@ -468,77 +458,148 @@ export async function drawingJumps(page: GatePage, name: string, objects: Record
     .map((p) => ({ ...p, atMs: ms(p.atFrame) }));
 }
 
-/** The clock gap realClockGap injects into the live loop. */
-export const GAP_MS = 2000;
-/** realClockGap injects the gap after this many live frames, while the page is still moving. */
-const GAP_AFTER_FRAMES = 6;
 /**
  * A value's one-frame budget is the largest change seen between two consecutive 1/60 s seek frames,
- * times this margin. The margin lets a page cap its time step at up to 4 frames (about 67 ms), so a
- * 50 ms cap passes. A page with no cap moves through the whole 2000 ms gap in one frame.
+ * times this margin. The margin lets a page cap its time step at up to 4 frames, or at the 67 ms that
+ * they round to. A page with no cap moves through the whole gap in one frame.
  */
-const BUDGET_MARGIN = 4;
+const BUDGET_MARGIN = 4.05;
 
-export interface RealClockGapOptions {
+/** A live run may trail its `?seek` frames by this much (a late timer, a slow first frame) before realClockGap calls it over. */
+const LIVE_LAG_MS = 500;
+
+interface RealClockGapOptions {
   /** The recorded input. The live run replays it with `replayInput` unless `drive` is given. Open `page` with the same samples. */
   input?: InputSamples;
   /** Starts input on the live page; it runs before the live frames are read. */
   drive?: (live: GatePage) => Promise<void>;
   /** How far the seek frames that set the budget reach, in ms. */
   spanMs?: number;
+  /** Takes the information lines, which change no verdict. */
+  notes?: string[] | undefined;
 }
 
+/** What the `?seek` frames say of a value: how far it may move in a frame, the least step that counts as a move, whether the live run must move it, at all and after the input, in which stages of the run it moves here, and where a gap shows most in each. */
+type SeekMove = { allowed: number; least: number; moves: boolean; afterInput: boolean; movesIn: boolean[]; plans: GapPlan[]; soon: GapPlan[]; broken: boolean };
+
+/** Whether a gap can show the time step of a value. */
+const shown = (m: SeekMove) => m.plans.some((g) => g.shows > 1);
+
 /**
- * Runs the page once on its live rAF loop with one 2000 ms timestamp jump injected, and fails each
- * value that moves more than its one-frame budget in any live frame. `page` must be a `?seek`
- * page: its seek frames set the budget. The live run opens the same file with the same options.
- * A page that moves only on input needs `input` or `drive`, or its loop never reaches the gap,
- * and the check fails.
+ * Runs the page once on its live rAF loop with gaps in the frame clock, and fails each value that moves more than its
+ * one-frame budget in any live frame. Each value gets a gap of its own before the input, while it plays and after it, in the
+ * middle of a move, where the `?seek` frames say that it shows the most (gap-plan.ts): a gap while the page still waits for its
+ * input would cross nothing, and one as long as a bob's period would bring it back to where it was.
+ *
+ * `page` must be a `?seek` page: its seek frames set the budget and say which values move. The live run opens the same
+ * file with the same options. A value that moves in the seek frames fails when the live run never reports it or never moves it
+ * (but one in the page's `unjudged`): nothing tested its time step. So does one that is no finite number in a live frame, but
+ * for one that is none in a seek frame either, which `values` reports. A page that moves only on input needs `input` or `drive`, or no gap ever comes, and the check fails.
+ * It comes in two parts: the budget is read from `page` now, and the run that it returns plays the live page.
  */
-export async function realClockGap(page: GatePage, opts: RealClockGapOptions = {}): Promise<string[]> {
+export async function clockGapRun(page: GatePage, opts: RealClockGapOptions = {}): Promise<LiveRun> {
   const { input, spanMs = 3000 } = opts;
   const drive = opts.drive ?? (input ? (live: GatePage) => replayInput(live, input) : undefined);
   if (page.options.seek === false) throw new Error("realClockGap needs a ?seek page to set the one-frame budget");
   // The live run reads every value raw, so the budget does too: a stepped value's budget is its largest drawing step.
   const seekFrames = await page.rawFrames(0, spanMs);
-  const budget = new Map<string, number>();
-  for (let i = 1; i < seekFrames.length; i++) {
-    for (const [name, v] of Object.entries(seekFrames[i]!.values)) {
-      const was = seekFrames[i - 1]!.values[name];
-      if (was === undefined) continue;
-      budget.set(name, Math.max(budget.get(name) ?? 0, Math.abs(v - was)));
-    }
+  const state = await page.state();
+  const { units } = state;
+  // A value that the page says only `?seek` moves (a schedule that a visitor starts by hand) need not move live.
+  const seekOnly = new Set(unjudgedIn(state) ?? []);
+  const inputAt = input && input.samples.length > 0 ? inputSpan(input) : { start: 0, end: 0 };
+  const seen = new Map<string, SeekMove>();
+  for (const name of valueNames(seekFrames)) {
+    const v = seriesOf(seekFrames, name);
+    const range = rangeOf(v);
+    const least = stillEps(range);
+    const steps = v.slice(1).map((x, i) => Math.abs(x - v[i]!));
+    const moves = !seekOnly.has(name) && movesAt(v, units[name]);
+    const afterInput = moves && steps.some((d, i) => d > least && seekFrames[i]!.ms > inputAt.end + 1e-6);
+    const allowed = Math.max(0, ...steps.filter(Number.isFinite)) * BUDGET_MARGIN;
+    // The first frame of each stage that the value moves in. In a stage where it never moves here, it may still do so live, as from the start.
+    const firstFrom = (from: number) => steps.findIndex((d, i) => d > least && seekFrames[i + 1]!.ms > from + 1e-6) + 1;
+    const starts = input ? [0, inputAt.start, inputAt.end].map(firstFrom) : [firstFrom(0)];
+    // The last frame of each stage: up to there a gap shows what the page does by itself.
+    const lastBy = (ms: number) => seekFrames.findLastIndex((f) => f.ms <= ms + 1e-6);
+    const ends = input ? [lastBy(inputAt.start), lastBy(inputAt.end), v.length - 1] : [v.length - 1];
+    const plan = (how: { reach?: number }) => (moves ? starts.map((k, stage) => gapPlan(v, k || starts.find((x) => x > 0) || 1, allowed, { ...how, ...(k > 0 && k < ends[stage]! ? { end: ends[stage]! } : {}) })) : []);
+    // One that is no number in a `?seek` frame is for `values` to report.
+    const broken = badFrame(seekFrames, name) !== null;
+    seen.set(name, { allowed, least, moves, afterInput, movesIn: starts.map((k) => k > 0), plans: plan({}), soon: plan({ reach: 0 }), broken });
   }
-  const live = await openPage(page.file, { ...page.options, seek: false, clockGap: { afterFrames: GAP_AFTER_FRAMES, ms: GAP_MS } });
-  try {
-    if (drive) await drive(live);
-    const { frames, gapIndex } = await live.liveFrames();
-    if (gapIndex === null) {
-      const hint = frames.length === 0 && !drive ? "; a page that moves only on input needs input or drive" : "";
-      return [`realClockGap: the live loop ran ${frames.length} frames and stopped before the ${GAP_MS} ms gap${hint}`];
-    }
-    const out: string[] = [];
-    for (const [name, maxStep] of budget) {
-      const allowed = maxStep * BUDGET_MARGIN;
-      let worst = { move: 0, at: -1 };
-      for (let i = 1; i < frames.length; i++) {
-        const a = frames[i - 1]!.values[name];
-        const b = frames[i]!.values[name];
-        if (a === undefined || b === undefined) continue;
-        const move = Math.abs(b - a);
-        if (move > worst.move) worst = { move, at: i };
-      }
-      if (worst.move > allowed * (1 + 1e-9) + 1e-9) {
-        const when = worst.at === gapIndex ? `in the frame after the ${GAP_MS} ms gap` : `in live frame ${worst.at}`;
-        out.push(`realClockGap: ${name} moves ${round(worst.move)} ${when}; its one-frame budget is ${round(allowed)}`);
-      }
-    }
-    return out;
-  } finally {
-    await live.close();
-  }
+  // Nothing changes at all: that is for zeroFrames to report.
+  if (zeroFrames(seekFrames).length > 0) return async () => [];
+  const last = lastMoveMs(seekFrames) ?? 0;
+  // A move so short that its first 4 frames cover it all looks the same with no cap.
+  const moving = [...seen].filter(([, m]) => m.moves);
+  const names = [...seekOnly].some((n) => seen.has(n) && movesAt(seriesOf(seekFrames, n), units[n]));
+  const none = moving.length > 0 ? null : names ? "unjudged names every value that moves" : "no value moves further than its unit's floor";
+  if (moving.length > 0 && !moving.some(([, m]) => shown(m))) opts.notes?.push(`note: time step: each move is over within 4 frames of its fastest step, so nothing shows whether the page caps its step (${moving.map(([n]) => n).join(", ")})`);
+  return () => playClockGap(page, seen, none, last, input, drive);
 }
 
-const round = (n: number) => Math.round(n * 1000) / 1000;
-/** Object lengths and speed ratios print to 2 decimals. */
-export const roundLengths = (n: number) => Math.round(n * 100) / 100;
+/** `none` says why no value of `seen` can be tested, or is null when one can. */
+async function playClockGap(page: GatePage, seen: Map<string, SeekMove>, none: string | null, lastMs: number, input: InputSamples | undefined, drive: RealClockGapOptions["drive"]): Promise<string[]> {
+  /** Plays the live page once, with the gaps of `values`, until each of them has moved. */
+  const play = async (values: [string, SeekMove][]) => {
+    const moves = Object.fromEntries(values.map(([n, { least, plans }]) => [n, { least, plans }]));
+    const live = await openPage(page.file, { ...page.options, seek: false, clockGap: { moves } });
+    try {
+      const t0 = performance.now();
+      if (drive) await drive(live);
+      // The page may sleep its loop between two moves, so it is over only once its `?seek` frames are: at their last move.
+      return await live.liveFrames(playedFrom(t0, input) + lastMs + LIVE_LAG_MS - performance.now(), values.filter(([, m]) => m.afterInput).map(([n]) => n));
+    } finally {
+      await live.close();
+    }
+  };
+  const { frames, gaps, moved, missed } = await play([...seen].filter(([, m]) => m.moves));
+  if (frames.length === 0) return [`realClockGap: the live loop ran no frame, so nothing tested its time step; the page moves on a requestAnimationFrame loop of its own, not by CSS or timers`];
+  const out: string[] = [];
+  const unmoved: string[] = [];
+  /** The line for a step of `name` over its budget in one live run. */
+  const overBudget = (name: string, run: { frames: Frame[]; gaps: ClockGap[] }) => {
+    const { allowed } = seen.get(name)!;
+    const v = seriesOf(run.frames, name);
+    let worst = { move: 0, at: -1 };
+    for (let i = 1; i < v.length; i++) {
+      const move = Math.abs(v[i]! - v[i - 1]!);
+      if (move > worst.move) worst = { move, at: i };
+    }
+    if (worst.move <= allowed * (1 + 1e-9) + 1e-9) return [];
+    const gap = run.gaps.find((g) => g.at === worst.at);
+    const when = gap ? `in the frame after a gap of ${gap.ms} ms` : `in live frame ${worst.at}`;
+    return [`realClockGap: ${name} moves ${round(worst.move)} ${when}; its one-frame budget is ${round(allowed)}${gap ? "; cap the loop's time step at 67 ms or less" : ""}`];
+  };
+  // A value that only the live page reports has no budget. It is still a number in every frame.
+  for (const name of valueNames(frames)) if (!seen.has(name)) seen.set(name, { allowed: Infinity, least: 0, moves: false, afterInput: false, movesIn: [], plans: [], soon: [], broken: false });
+  for (const [name, m] of seen) {
+    if (m.broken) continue;
+    const bad = badFrame(frames, name);
+    // One that comes up and never moves, such as a count in a late toast, has no step to test.
+    if (bad === "never") out.push(...(m.moves ? [`realClockGap: the live run never reports ${name}`] : []));
+    else if (bad) out.push(`realClockGap: ${name} is ${bad.is} in live frame ${bad.frame}; a step of it cannot be measured`);
+    else if (m.moves && !moved.includes(name)) unmoved.push(name);
+    else out.push(...overBudget(name, { frames, gaps }));
+  }
+  if (unmoved.length > 0) {
+    // A gap in one value's move can jump over all of another's: a flick is over in 40 ms. A run with no gap tells that from a value that never moves live.
+    const alone = await play(unmoved.map((n) => [n, { ...seen.get(n)!, plans: [] }]));
+    for (const name of unmoved) {
+      if (!alone.moved.includes(name)) out.push(`realClockGap: ${name} moves under ?seek, but never in the live run, so nothing tested its time step; play it there too (or name it in unjudged when only a visitor starts it)`);
+      else if (shown(seen.get(name)!)) out.push(`realClockGap: a gap in the frame clock skips the whole move of ${name}; cap the loop's time step at 67 ms or less`);
+    }
+  }
+  // A loop that stops sooner than its `?seek` frames do was over before its gap. Its move meets one right as it starts.
+  // In a stage where `?seek` moves it nowhere, a value may still go its last frame live, and no gap is due for that.
+  const met = new Set(gaps.flatMap((g) => g.of));
+  const late = [...new Set(missed.filter(({ name, stage }) => seen.get(name)!.movesIn[stage] || !met.has(name)).map(({ name }) => name))].filter((n) => shown(seen.get(n)!));
+  if (late.length > 0 && out.length === 0) {
+    const again = await play(late.map((n) => [n, { ...seen.get(n)!, plans: seen.get(n)!.soon }]));
+    const tested = new Set([...met, ...again.gaps.flatMap((g) => g.of)]);
+    for (const name of late) out.push(...(tested.has(name) ? overBudget(name, again) : [`realClockGap: the live loop stops as ${name} moves, before a gap in its clock could come, so nothing tested its time step`]));
+  }
+  if (out.length === 0 && none) out.push(`realClockGap: ${none}, so nothing tested the page's time step`);
+  return out;
+}

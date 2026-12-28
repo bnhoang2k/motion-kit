@@ -10,18 +10,18 @@ import { inputSpan } from "./synthetic-input.ts";
  * out as an HTML grid with a label under each, and screenshots that grid. No image library is needed.
  */
 
-export const SHEET_COLUMNS = 4;
+const SHEET_COLUMNS = 4;
 /** Each cell's width in px; the height keeps the page's viewport ratio. */
-export const CELL_PX = 360;
+const CELL_PX = 360;
 const PAD_PX = 16;
 const GAP_PX = 12;
 /** The tallest sheet: an agent's image read shrinks anything larger. */
-export const SHEET_MAX_PX = 2000;
+const SHEET_MAX_PX = 2000;
 /** Room for the header (two lines) and for each caption line, in px. */
 const HEADER_PX = 56;
 const CAPTION_PX = 24;
 
-export type SheetCell = { ms: number; note: string; src: string; dot: [number, number] | null };
+type SheetCell = { ms: number; note: string; src: string; dot: [number, number] | null };
 /** `note` says what input played; `view` says whether the shots are cropped, and to what. */
 export type FrameSheet = { png: Uint8Array; times: number[]; note: string; view: string };
 
@@ -96,7 +96,7 @@ export function withPoints(box: Box | null, points: [number, number][]): Box | n
 }
 
 /** The sheet's width in px for `columns` cells. */
-export const sheetWidth = (columns: number) => 2 * PAD_PX + columns * CELL_PX + (columns - 1) * GAP_PX;
+const sheetWidth = (columns: number) => 2 * PAD_PX + columns * CELL_PX + (columns - 1) * GAP_PX;
 
 /**
  * The grid page: a title line, then one cell per time with its shot, a ring where the pointer is held, and its label.

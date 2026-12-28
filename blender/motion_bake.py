@@ -37,14 +37,26 @@ def spring_offset(visual_duration, bounce):
     return lambda t, e0: math.exp(-w0 * t) * (e0 + w0 * e0 * t)
 
 
-def settle_time(visual_duration):
-    return 1.8 * visual_duration
+SETTLE_TOLERANCE = 0.005
+
+
+def settle_time(visual_duration, bounce=0.0):
+    """After this time the offset stays under 0.5 % of the distance. Same rule as settleTime in spring.ts.
+
+    Up to bounce 0.4 (UI feels) it is 1.8 x visualDuration. Above it (film feels) it comes from the decay
+    envelope e^(-z*w0*t) / sqrt(1 - z^2), so a bouncier spring is baked until it has really settled.
+    """
+    if bounce <= 0.4:
+        return 1.8 * visual_duration
+    w0 = 2 * math.pi / (1.2 * visual_duration)
+    z = max(1 - bounce, MIN_DAMPING)
+    return math.log(1 / (SETTLE_TOLERANCE * math.sqrt(1 - z * z))) / (z * w0)
 
 
 def bake_points(x0, x1, spring, fps=30):
     """(frame offset, value) pairs, one per frame. The last one lands exactly on x1."""
     f = spring_offset(spring["visualDuration"], spring["bounce"])
-    n = max(1, math.ceil(settle_time(spring["visualDuration"]) * fps))
+    n = max(1, math.ceil(settle_time(spring["visualDuration"], spring["bounce"]) * fps))
     return [(i, x1 if i == n else x1 + f(i / fps, x0 - x1)) for i in range(n + 1)]
 
 

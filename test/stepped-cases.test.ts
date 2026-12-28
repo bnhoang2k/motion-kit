@@ -62,17 +62,17 @@ describe("seriesOf", () => {
 });
 
 describe("sweepRead", () => {
-  it("reads a loop over its span and the read-ahead, and keeps the pops before the span's end", () => {
+  it("reads a loop over its span and the read-ahead, and keeps the pops before the span's end", async () => {
     // A 1 s loop is read 3000 ms (two periods, at least 3 s) plus 4000 ms; its teleports every 500 ms after the first.
-    const { pops, drawings } = sweepRead({ value: [[500, 0], [500, 120]], slopes: { cx: 1, cy: 0 }, loop: true });
+    const { pops, drawings } = await sweepRead({ value: [[500, 0], [500, 120]], slopes: { cx: 1, cy: 0 }, loop: true });
     expect(pops.map((p) => [p.atFrame, p.kind])).toEqual([30, 60, 90, 120, 150, 180].map((f) => [f, "teleport"]));
     expect(drawings.reduce((n, d) => n + d.frames, 0)).toBe(421);
   });
 
-  it("a motion at another size is the same motion in object lengths", () => {
+  it("a motion at another size is the same motion in object lengths", async () => {
     const m = atSize({ value: [[500, 0], [500, 60]], loop: true }, 120);
     expect([m.sizePx, m.value, m.at, m.viewport]).toEqual([120, [[500, 0], [500, 180]], [1920, 1080], [3840, 2160]]);
-    expect(sweepRead(m).pops[0]).toMatchObject({ kind: "teleport", lengths: expect.closeTo(1.5, 9) });
+    expect((await sweepRead(m)).pops[0]).toMatchObject({ kind: "teleport", lengths: expect.closeTo(1.5, 9) });
   });
 
   it("a fixture page's dot sits where stepped.js draws it, and repeats every period", () => {

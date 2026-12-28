@@ -1,3 +1,4 @@
+import { cutAt, cutInto } from "./cuts.ts";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { TOLERANCE_FLOORS } from "../core/bar.ts";
@@ -5,24 +6,27 @@ import { KINDS } from "../core/kinds.ts";
 import type { KindName } from "../core/types.ts";
 import { kitRoot, readTextFile } from "../core/kit-root.ts";
 import { audit, literalExemption, type PageScript } from "./audit.ts";
-import { FRAME_MS, openPage, sleep, type Frame, type GatePage, type InputSamples, type OpenOptions } from "./harness.ts";
+import { openPage, sleep, type Frame, type GatePage, type InputSamples, type OpenOptions } from "./harness.ts";
+import { FRAME_MS, round, roundLengths } from "./numbers.ts";
 import { drawnRead } from "./drawn.ts";
-import { checkExtents, extentsOf, membershipSteps, type Extents } from "./extents.ts";
 import type { LeadWindow } from "./leads.ts";
+import { LIVE_STILL, playLive, untilRest } from "./live-run.ts";
 import { checkObjects, objectOf } from "./objects.ts";
 import { heldPoses, poses } from "./poses.ts";
-import { drawingJumps, noHook, realClockGap, roundLengths, suddenJumps, zeroFrames } from "./self-checks.ts";
+import { clockGapRun, drawingJumps, noHook, suddenJumps, zeroFrames } from "./self-checks.ts";
 import { driveInput, INPUT_START_MS, inputChanges, inputSpan, syntheticInput } from "./synthetic-input.ts";
-import { runChecks, type Check, type Verdict } from "./verdict.ts";
-import { HOLD_MS, lastMoveMs, movedAtSpeedBefore, neverFasterThan, rangeOf, REST_FRAMES, sameSteadyStep, series, steadyStep, stillEps, stillTol, unitFloor, valueNames } from "./series.ts";
+import { seekOnlyOf, stillMoving, unseen } from "./unseen.ts";
+import { runChecks, type Check, type LiveRun, type Verdict } from "./verdict.ts";
+import { badFrame, HOLD_MS, lastMoveMs, moves, neverFasterThan, rangeOf, REST_FRAMES, series, stillEps, stillTol, unitFloor, valueIn, valueNames } from "./series.ts";
 import { causedWindows, causesOf, repeatCause, type Cause } from "./causes.ts";
-import { firstMoveMs, LOOP_LEAD_MS, LOOP_PERIOD_MS, periodicOf, PERIODIC_SCAN_MS, type Periodic } from "./periodic.ts";
+import { firstMoveMs, LOOP_LEAD_MS, PERIODIC_SCAN_MS } from "./periodic.ts";
+import { ENDLESS_HOLD_MS, ENDLESS_MIN_MS, ENDLESS_SLACK, loopScanEnd, loopsIn, motionOf, motionScanMs, onsets, quietRead, SEQUENCE_SCAN_MS, type Loop, type MotionRead, type Onset, type StillRead } from "./motion.ts";
 
 export { rangeOf, REST_FRAMES, series, stillEps, unitFloor, valueNames };
 
 /**
  * Gate B, the kind gate. It needs no trace: it runs the static audit, then the rules every
- * page of a kind must meet (`kinds/<kind>/rules.md`). The rules for every kind live here; each
+ * page must meet (`kinds/rules.md` and its kind's `kinds/<kind>/rules.md`). The rules for every kind live here; each
  * `kinds/<kind>/gate.ts` exports the rules of its own kind.
  *
  * Each rule returns its failures, one line each, starting with its own name. A rule reports only
@@ -40,22 +44,22 @@ export type RuleContext = {
   /**
    * How far the `?seek` frames reach, in ms. With the synthetic input: SPAN_MS, plus how long it waits for the page's
    * load motion. With a recorded input: SPAN_MS, the last trace row, or the last input sample plus SETTLE_MS, the latest.
-   * A live or scroll page is also read to SETTLE_MS past the end of the sequence the input starts (liveSpan), however
+   * A live or scroll page is also read to SETTLE_MS past the end of the sequence the input starts, however
    * long that is, up to SEQUENCE_SCAN_MS past the input.
    */
   spanMs?: number;
   /** What starts the motion on a choreo or sim page (causesOf the input). The other kinds do not read it. */
   causes?: Cause[];
-  /** Values a copied bar's trace.json marks as held in drawings on purpose. The page reads them as their pose lines. */
+  /** Values held in drawings on purpose: the ones a copied bar's trace.json marks and the page's own `__state().stepped`. The page reads them as their pose lines. */
   stepped?: string[];
+  /** The stepped values that only the page itself names, with no recording to show their drawings. */
+  declared?: string[];
   /** Values a copied bar's trace.json marks as a control's keyframe tween beside the bodies. A sim page's `energyFalls` leaves them out. */
   tweens?: string[];
-  /**
-   * Values a copied bar's trace.json declares as an edge of many moving parts, by value name, with the edge and the parts
-   * (extents.ts). The `extents` rule guards each one; the envelope's pulse attack and the `overshoot` rule leave out
-   * those whose guard passes.
-   */
-  extents?: Extents;
+  /** Values a copied bar's trace.json marks as read off its drawing. The page leaves them out of every read the motion rules make. */
+  measured?: string[];
+  /** The page values a copied bar's trace.json records, by its channels. */
+  recorded?: string[];
   /**
    * Where rules put notes: information lines that never change the verdict. kindGate makes one per run and copies it
    * into KindVerdict `notes`.
@@ -63,12 +67,29 @@ export type RuleContext = {
   notes?: string[];
 };
 export type KindRule = { name: string; check(page: GatePage, ctx: RuleContext): Promise<string[]> };
+/** What starts motion on the page: the run's causes, or the ones its input holds. */
+export const causesIn = (ctx: RuleContext) => ctx.causes ?? causesOf(ctx.input);
+/**
+ * A rule that waits on a live page. `start` reads what it needs from the `?seek` page and returns the wait, which kindGate
+ * plays beside the other rules' (runChecks); `check` does both in turn.
+ */
+export type LiveRule = KindRule & { start(page: GatePage, ctx: RuleContext): Promise<LiveRun> };
+export const liveRule = (name: string, start: LiveRule["start"]): LiveRule => ({
+  name,
+  start,
+  check: async (page, ctx) => {
+    const run = await start(page, ctx);
+    return [...(run.found ?? []), ...(await run())];
+  },
+});
+/** A rule as runChecks takes it: a live rule hands over its wait, so it plays beside the others'. */
+export const checkOf = (rule: KindRule, page: GatePage, ctx: RuleContext): Check => () => ("start" in rule ? (rule as LiveRule).start(page, ctx) : rule.check(page, ctx));
 /** `distances` and `notes` are information lines: they never change the verdict. */
 export type KindVerdict = Verdict & { kind: KindName | null; distances: string[]; notes: string[] };
 
 /** A move a cut ends sooner than this after it starts is cut off: its pops are not judged. */
 const CUT_OFF_MS = 100;
-/** The least the `?seek` frames reach, in ms, when the input starts INPUT_START_MS in. A sequence that runs on is read to its end (liveSpan, causedSpan). */
+/** The least the `?seek` frames reach, in ms, when the input starts INPUT_START_MS in. A sequence that runs on is read to its end (planOf). */
 export const SPAN_MS = 3000;
 /** An idle page's rules read this many periods of its longest designed loop, after its lead-in. */
 export const IDLE_PERIODS_READ = 2;
@@ -90,29 +111,19 @@ export function inputPastSpan(input: InputSamples | null, spanMs: number): strin
 }
 
 /** Kinds whose motion starts from causes: their shared rules read the caused windows and leave loops out. */
-export const CAUSED_KINDS: readonly KindName[] = ["choreo", "sim"];
+const CAUSED_KINDS: readonly KindName[] = ["choreo", "sim"];
 const isCaused = (ctx: RuleContext) => CAUSED_KINDS.includes(ctx.kind);
 /** On a choreo or sim page the rules read at least this long after the last cause stops: sim's 4 s rest bound, then a second more. */
-export const CAUSE_SETTLE_MS = 5000;
-/** How far past the last cause's stop the gate looks for the end of a choreo or sim sequence. The rules read SETTLE_MS past that end. */
-export const SEQUENCE_SCAN_MS = 15000;
-/** How long after its synthetic tap the gate looks for an answer, to tell a tap-started page from a load-started one. */
-const TAP_PROBE_MS = 1500;
-
+const CAUSE_SETTLE_MS = 5000;
 /** How long the gate watches a page with no input for its load motion to end. */
-export const LOAD_SCAN_MS = 15000;
-/** A live page is at rest when no value moves more than this between two reads 50 ms apart. */
-const LIVE_STILL = 1e-3;
-
-/** Kinds a page may name that have no knobs and no kind gate yet: one-shot moves use `feels` and `moves`. */
-const GATELESS_KINDS = ["oneshot"];
+const LOAD_SCAN_MS = 15000;
 
 /**
  * A kind's rules, and on a live or scroll page `inputLeads`: the stepped values its input rule judges inside the input
  * window (leads.ts leadWindow), and that window, which the envelope rule leaves out for them.
  */
 type KindRules = { rules: KindRule[]; inputLeads?: (page: GatePage, ctx: RuleContext) => Promise<LeadWindow> };
-const KIND_RULES: Partial<Record<KindName, () => Promise<KindRules>>> = {
+const KIND_RULES: Record<KindName, () => Promise<KindRules>> = {
   live: () => import("../../kinds/live/gate.ts"),
   idle: () => import("../../kinds/idle/gate.ts"),
   scroll: () => import("../../kinds/scroll/gate.ts"),
@@ -120,9 +131,11 @@ const KIND_RULES: Partial<Record<KindName, () => Promise<KindRules>>> = {
   sim: () => import("../../kinds/sim/gate.ts"),
 };
 
+const isKind = (name: string): name is KindName => (KINDS as readonly string[]).includes(name);
+
 // ---- shared helpers for the rules -----------------------------------------------------------
 
-export const round = (n: number) => Math.round(n * 1000) / 1000;
+export { round };
 
 /** The time of the first frame at or after `fromMs` from which every value holds still for REST_FRAMES steps, or the last frame's time. */
 export function restAfter(frames: Frame[], fromMs: number): number {
@@ -169,76 +182,14 @@ export function reopen(page: GatePage, options: OpenOptions): Promise<GatePage> 
   return openPage(page.file, { ...page.options, ...options });
 }
 
-/** Plays the input on a live page, when there is one. */
-export async function drive(live: GatePage, ctx: RuleContext): Promise<void> {
-  if (ctx.input) await driveInput(live, ctx.input);
-}
-
-/** The page is at rest when each value but its loops changes by no more than its floor over this long. */
-export const REST_WINDOW_MS = 1000;
-
-/**
- * Polls a live page's values every 50 ms until it is at rest, and returns the page's clock (`performance.now()`) when it
- * came to rest, or null when it is still moving after `timeoutMs`. Values named in `ignore` (loops) are not read.
- *
- * It came to rest when no value moved more than LIVE_STILL between two reads 50 ms apart for 150 ms (the clock at the third
- * quiet read is what the rAF count starts from), and the page is at rest only when, over the last REST_WINDOW_MS, each
- * value's total change is within `floors[name]` (LIVE_STILL for a value with no floor): a creep too slow for the first
- * test to see (0.001 in 50 ms is 0.02 a second) is still moving. A value a read lacks is moving.
- */
-export async function waitForRest(live: GatePage, timeoutMs = 5000, ignore: Set<string> = new Set(), floors: Record<string, number> = {}): Promise<number | null> {
-  const end = performance.now() + timeoutMs;
-  let prev: Record<string, number> | null = null;
-  let quiet = 0;
-  let restAt: number | null = null;
-  const reads: { at: number; values: Record<string, number> }[] = [];
-  while (performance.now() < end) {
-    const at = performance.now();
-    const values = Object.fromEntries(Object.entries((await live.state()).values).filter(([k]) => !ignore.has(k)));
-    const moved = prev === null || Object.keys({ ...values, ...prev }).some((k) => !(Math.abs((values[k] ?? Number.NaN) - (prev![k] ?? Number.NaN)) <= LIVE_STILL));
-    quiet = moved ? 0 : quiet + 1;
-    if (moved) restAt = null;
-    else if (quiet >= 3 && restAt === null) restAt = await live.page.evaluate(() => performance.now());
-    prev = values;
-    reads.push({ at, values });
-    while (reads.length > 1 && reads[1]!.at <= at - REST_WINDOW_MS) reads.shift();
-    if (restAt !== null && at - reads[0]!.at >= REST_WINDOW_MS - 1e-6 && settledOver(reads, floors)) return restAt;
-    await sleep(50);
-  }
-  return null;
-}
-
-/** Whether every value in `reads` stays within its floor (LIVE_STILL with none) from its lowest read to its highest. */
-function settledOver(reads: { values: Record<string, number> }[], floors: Record<string, number>): boolean {
-  const names = new Set(reads.flatMap((r) => Object.keys(r.values)));
-  return [...names].every((n) => {
-    const vs = reads.map((r) => r.values[n] ?? Number.NaN);
-    return Math.max(...vs) - Math.min(...vs) <= (floors[n] ?? LIVE_STILL);
-  });
-}
-
 // ---- the rules for every kind ---------------------------------------------------------------
 
 /** A pulse's attack, from its start to its peak, is 40 to 120 ms. */
-export const ATTACK_MS = [40, 120] as const;
+const ATTACK_MS = [40, 120] as const;
 /** A pulse comes back toward where it started: it ends within this share of its peak. */
 const PULSE_RETURN = 0.5;
 /** A pulse peaks within this long of its start. A slower rise and fall is a move or a loop, not a flash. */
 const PULSE_PEAK_MS = 500;
-/** How far the gate looks for a pulse-shaped value's repeats. 15 s holds 3 starts of a 5 s loop. */
-const LOOP_SCAN_MS = 15000;
-/** A value is a loop when it starts the same way 3 or more times, evenly spaced (within 1 frame). */
-const LOOP_STARTS = 3;
-
-/** `eps`, when set, is the still tolerance the onset was found by and is judged by (onsets' `wide`). */
-type Onset = { name: string; i: number; ms: number; rising: boolean; eps?: number };
-
-/**
- * The still tolerance a value's starts are found by (`eps`), and, for an idle value that never rests (driftOf), the
- * tolerance of its whole range (`wide`): a move after a hold of HOLD_MS or more by `wide` starts too, judged by `wide`.
- */
-type StillRead = { eps: number; wide?: number };
-
 /** One 1/60 s frame that covers more than this share of a smooth start's whole change is a pop. */
 const POP_SHARE = 0.5;
 
@@ -246,53 +197,18 @@ const POP_SHARE = 0.5;
 const FLICK_FRAMES = 2;
 
 /**
- * Every place a value starts to move after holding still for 2 frame steps (the page counts as
- * still before its first frame), outside the windows (motion the input drives) and away from a cut. With a `wide`
- * tolerance (StillRead), a place it starts to move after holding still by `wide` for HOLD_MS or more starts too: a
- * pause that creeps too slowly to see, which the tight tolerance of a drift reads as motion.
- */
-function onsets(frames: Frame[], windows: [number, number][], cuts: number[], tolOf: (name: string, v: number[]) => StillRead = (_, v) => ({ eps: stillTol(v) })): Onset[] {
-  const out: Onset[] = [];
-  const inWindow = (ms: number) => windows.some((w) => ms + FRAME_MS >= w[0] - 1e-6 && ms <= w[1] + 1e-6);
-  for (const name of valueNames(frames)) {
-    const v = series(frames, name);
-    const { eps, wide } = tolOf(name, v);
-    const movingBy = (i: number, e: number) => i >= 0 && Math.abs(v[i + 1]! - v[i]!) > e;
-    const moving = (i: number) => movingBy(i, eps);
-    const holdSteps = Math.ceil(HOLD_MS / FRAME_MS - 1e-6);
-    const heldWide = (i: number) => wide !== undefined && movingBy(i, wide) && Array.from({ length: holdSteps }, (_, k) => i - 1 - k).every((j) => !movingBy(j, wide));
-    const starts = new Set<number>();
-    for (let i = 0; i + 1 < frames.length; i++) {
-      // A start, or, while the value moves, the first frame step past the frames a cut leaves out (below): what
-      // follows a cut is new motion.
-      const afterCut = i > 0 && cuts.some((c) => frames[i - 1]!.ms <= c + 2 * FRAME_MS + 1e-6 && frames[i]!.ms > c + 2 * FRAME_MS + 1e-6);
-      const long = heldWide(i);
-      if (!long && (!moving(i) || (!afterCut && (moving(i - 1) || moving(i - 2))))) continue;
-      const ms = frames[i]!.ms;
-      if (inWindow(ms)) continue;
-      if (!afterCut && cuts.some((c) => c >= ms - FRAME_MS && c <= ms + 2 * FRAME_MS)) continue;
-      if (starts.has(i)) continue;
-      starts.add(i);
-      out.push({ name, i, ms, rising: v[i + 1]! > v[i]!, ...(long ? { eps: wide } : {}) });
-    }
-  }
-  return out;
-}
-
-/**
  * An onset's frames until the value rests, or until a cut (what follows a cut is new motion, which may jump): its
  * whole change (the farthest it goes, either way, so an anticipation dip before the move does not count as the move),
  * its swing (the highest value less the lowest, over those frames), where it ends, and whether it ends at rest (`held`:
  * the value held still for REST_FRAMES steps, not cut and not out of frames).
  */
-function segment(frames: Frame[], o: Onset, eps: number, cuts: number[] = []) {
+function segment(frames: Frame[], o: Onset, eps: number, cuts: number[]) {
   const v = series(frames, o.name);
   let end = o.i;
   let still = 0;
-  const cutIn = (j: number) => cuts.some((c) => c >= frames[j]!.ms + FRAME_MS / 2 - 1e-6 && c <= frames[j + 1]!.ms + FRAME_MS / 2 + 1e-6);
   let cut = false;
   for (let j = o.i; j + 1 < frames.length && still < REST_FRAMES; j++) {
-    if (j > o.i && cutIn(j)) {
+    if (j > o.i && cutInto(cuts, frames[j]!.ms)) {
       cut = true;
       break;
     }
@@ -315,7 +231,7 @@ function segment(frames: Frame[], o: Onset, eps: number, cuts: number[] = []) {
  * drawing (the motion starts somewhere in the drawing before it, as a smooth start is read at the middle of its
  * frame) to the start of its peak drawing.
  */
-async function pulseAttack(page: GatePage, o: Onset, peakMs: number, dir: number, eps: number, stepped = false): Promise<number> {
+async function pulseAttack(page: GatePage, o: Onset, peakMs: number, dir: number, eps: number, stepped: boolean): Promise<number> {
   if (stepped) return drawingAttack(page, o, peakMs, dir, eps);
   const dt = FRAME_MS / 8;
   const at = (fs: Frame[]) => fs.map((f) => f.values[o.name] ?? Number.NaN);
@@ -394,15 +310,11 @@ async function longestLegMs(page: GatePage, name: string, fromMs: number, toMs: 
  * What is wrong with one onset: a pop (against its whole change), a pulse attack out of bounds, or a fade that rises.
  * The pulse and fade tests keep the whole change. A move that comes back to where it started and holds there (a shake,
  * a bob) has no pop test here: its frames are part of a swing that goes both ways, so a frame is a share of the swing
- * that no whole change measures, and the suddenJumps rule reads the motion between its frames instead. A value that is
- * an `extent` (a checked edge of many moving parts) has no attack bound: it turns when another part becomes the extreme
- * one, which is no flash. Its `frames` carry the edge as the parts drawn through it moved it (`byMotion`): in a step that
- * changes who is in its union (a part comes back or goes gone) the jump of who is in is left out, so a part that jumps in
- * that step is a pop, as against the motion alone, and the one that came or went is not. An onset whose whole
+ * that no whole change measures, and the suddenJumps rule reads the motion between its frames instead. An onset whose whole
  * change is below its unit's tolerance floor (TOLERANCE_FLOORS: 0.5 px, 0.002 scale, 0.01 opacity, ...) is too
  * small to see, so it has no problem: a spring or a smoothed scroll that snaps to rest at the end of a still stretch.
  */
-async function onsetProblems(page: GatePage, frames: Frame[], o: Onset, unit: string | undefined, isLoop: (o: Onset) => Promise<boolean>, stepped: boolean, caused = false, cuts: number[] = [], isDesigned: (o: Onset) => Promise<boolean> = isLoop, extent = false, eps = stillTol(series(frames, o.name))): Promise<string[]> {
+async function onsetProblems(page: GatePage, frames: Frame[], o: Onset, unit: string | undefined, isLoop: boolean, stepped: boolean, caused: boolean, cuts: number[], eps: number): Promise<string[]> {
   const seg = segment(frames, o, eps, cuts);
   const at = `${o.name} at ${round(o.ms)} ms`;
   const out: string[] = [];
@@ -436,10 +348,10 @@ async function onsetProblems(page: GatePage, frames: Frame[], o: Onset, unit: st
   // A stepped value's pose line reaches its peak drawing one drawing late: whether it peaks in time is read on its drawings.
   const peaksIn = stepped ? await drawingAttack(page, o, frames[seg.peak]!.ms, seg.dir, eps) : frames[seg.peak]!.ms - o.ms;
   const pulse = seg.left <= PULSE_RETURN * seg.total && (caused || peaksIn <= PULSE_PEAK_MS);
-  if (pulse && !caused && !extent && !(await isLoop(o))) {
+  if (pulse && !caused && !isLoop) {
     const ms = await pulseAttack(page, o, frames[seg.peak]!.ms, seg.dir, eps, stepped);
     if (ms < ATTACK_MS[0] || ms > ATTACK_MS[1]) out.push(`${at} is a pulse that peaks ${Math.round(ms)} ms after it starts; a pulse's attack is ${ATTACK_MS[0]} to ${ATTACK_MS[1]} ms`);
-  } else if (!pulse && unit === "opacity" && seg.dir < 0 && !(await isDesigned(o))) {
+  } else if (!pulse && unit === "opacity" && seg.dir < 0 && !isLoop) {
     for (let j = o.i; j < seg.end; j++) {
       if (seg.v[j + 1]! - seg.v[j]! > eps) {
         out.push(`${o.name} rises at ${round(frames[j]!.ms)} ms, during the fade that starts at ${round(o.ms)} ms; fades only fall`);
@@ -450,167 +362,16 @@ async function onsetProblems(page: GatePage, frames: Frame[], o: Onset, unit: st
   return out;
 }
 
-/** A loop is a value whose starts, or whose peaks of equal height, repeat at a fixed period: this many times or more. */
-const evenly = (times: number[]) => {
-  if (times.length < LOOP_STARTS) return false;
-  const gaps = times.slice(1).map((t, k) => t - times[k]!);
-  return Math.max(...gaps) - Math.min(...gaps) <= FRAME_MS + 1e-6;
-};
+/** What each value on the page does (motion.ts), read with the gate's input. */
+export const motionFor = (page: GatePage, ctx: RuleContext) => motionOf(page, motionRead(ctx.kind, ctx.input, ctx.cuts));
+const motionRead = (kind: KindName, input: InputSamples | null, cuts: number[]): MotionRead => ({ causes: causesOf(input), cuts, idle: kind === "idle" });
 
-/** The last of `times` is within one period (the last gap), plus a frame, of `endMs`: the repeats run to the end of the frames read. */
-const repeatsTo = (times: number[], endMs: number) => times.length > 1 && endMs - times[times.length - 1]! <= times[times.length - 1]! - times[times.length - 2]! + FRAME_MS + 1e-6;
-
-/**
- * Whether the loop sort takes a value that moves at one steady speed for a loop. With a first cause after load (`causeMs`
- * above 0: a tap on a choreo or sim page, the first input sample on a live or scroll page) the value must move the same
- * with no input: `quiet`, the page's frames read with no input, ends at the same steady speed, so the cause did not start
- * it (a marquee that starts a little after load, one that eases in, a strip a hand holds and lets go), and `quiet` itself must
- * hold that speed from the end of its lead-in, as a value with no cause must: a breath that turns into a creep from load is no
- * loop on a page that also answers a tap. A fling clamped
- * to a minimum speed, a breath that a creep follows, a tween with no clamp are at rest or breathing in `quiet`, whichever way the
- * breath was going when the cause came. Without `quiet` the value itself must have been moving at that speed in the frame
- * before the cause (movedAtSpeedBefore). With no cause (an idle page, or a page that starts on load) it must hold that speed
- * from the end of its lead-in, LOOP_LEAD_MS after it first moves, to the end of the frames: a ramp up to the speed is that
- * lead-in, a breath that turns into a creep later is not.
- */
-function steadyLoop(frames: Frame[], name: string, causeMs: number | undefined, quiet: Frame[] | undefined): boolean {
-  if (causeMs !== undefined && causeMs > 0) {
-    const step = steadyStep(frames, name);
-    if (step === null) return false;
-    return quiet ? sameSteadyStep(quiet, frames, name, step) && holdsFromLeadIn(quiet, name) : movedAtSpeedBefore(frames, name, causeMs, step);
-  }
-  return holdsFromLeadIn(frames, name);
-}
-
-/** Whether `name` holds one steady speed from the end of its lead-in, LOOP_LEAD_MS after it first moves, to the end of `frames`. */
-function holdsFromLeadIn(frames: Frame[], name: string): boolean {
-  const from = firstMoveMs(frames, name);
-  return from !== null && steadyStep(frames, name, from + LOOP_LEAD_MS) !== null;
-}
-
-/** Whether `drift`, how far a loop moves on over the read, is more than its unit's `floor`: a loop comes back to where it was. */
-const drifted = (drift: number, floor: number) => drift > floor + 1e-9;
-
-/**
- * The values in `frames` that loop by their onsets or by one steady speed: the two branches of the loop sort that read
- * the frames alone (loopSet adds the values periodOf finds). A value that starts the same way (an onset in the same
- * direction) 3 or more times at a fixed period of LOOP_PERIOD_MS's lower bound or more, as the envelope's loop test reads
- * it, and keeps its range each period: every period's swing is as large as the first's, and, but for a value in deg
- * (a hand that ticks round), it starts and tops out at the same levels: each period's levels and swing are the first's,
- * within the unit floor (and what a crest known only to a frame can be off). A per-period step in px, scale or opacity (a
- * staircase) or a swing that grows each beat is no loop, however small: the drift of the whole read is held to the floor. The
- * starts repeat to the end: the last start is within one period, plus a frame, of the last frame. A piece that steps
- * or breathes a few times and holds stops before the end, so it is no loop. A value that moves at one steady speed over
- * the last 500 ms (steadyStep: a marquee, a strip that drifts) is a loop too, whatever it did before a hand held it or
- * eased it back to its drift. `causeMs` is when the first cause starts: a tap on a choreo or sim page, the first input
- * sample on a live or scroll page (0 or none for a page with no input, or that starts on load). With a cause the steady
- * value must move the same in `quiet`, the frames read with no input; with none it must hold that speed from the end of
- * its lead-in (steadyLoop). A value that starts at a cause and never stops (a tween with no clamp, a body with no friction, a fling
- * clamped to a minimum speed) looks the same at the end of the read, and is a fault the span and rest rules must still see.
- */
-export function loopNames(frames: Frame[], windows: [number, number][], cuts: number[], causeMs?: number, units: Record<string, string> = {}, quiet?: Frame[]): Set<string> {
-  const out = new Set<string>();
-  const os = onsets(frames, windows, cuts);
-  for (const name of valueNames(frames)) {
-    for (const rising of [true, false]) {
-      const mine = os.filter((o) => o.name === name && o.rising === rising);
-      const starts = mine.map((o) => o.ms);
-      if (evenly(starts) && starts[1]! - starts[0]! >= LOOP_PERIOD_MS[0] - FRAME_MS && repeatsTo(starts, frames[frames.length - 1]!.ms) && holdsEachPeriod(frames, name, mine, units[name])) out.add(name);
-    }
-    if (out.has(name)) continue;
-    // A value that moves at one steady speed to the end (a marquee, a strip that drifts) has no onsets.
-    if (steadyLoop(frames, name, causeMs, quiet)) out.add(name);
-  }
-  return out;
-}
-
-/**
- * Whether the value `name` keeps its swing each period between the onsets `starts`: each period's range (its highest
- * frame less its lowest) matches the first period's, and, but for a value in deg, so do its lowest and highest frames,
- * so the value starts each period where it started the last. The levels are compared across the read, the last period
- * against the first (every period against the first), so a sub-floor change each period that adds up fails; each match
- * is within the unit's floor, and a crest known only to a frame can be off by half the bend of the frames at it. (A period's change is judged with the same test as a periodic loop's, drifted.)
- */
-function holdsEachPeriod(frames: Frame[], name: string, starts: Onset[], unit: string | undefined): boolean {
-  const v = series(frames, name);
-  const periods = starts.slice(1).map((o, k) => v.slice(starts[k]!.i, o.i + 1));
-  const floor = unitFloor(unit, rangeOf(v));
-  /**
-   * How far the crest the frame at `at` stands for can be above (or below) it: half the bend of the frames there (the
-   * second difference), as a smooth crest sampled at any phase is within an eighth of it and a corner within a half. The
-   * frame step beside it where the period's frames end.
-   */
-  const beside = (p: number[], at: number) =>
-    at > 0 && at + 1 < p.length ? Math.abs(p[at - 1]! - 2 * p[at]! + p[at + 1]!) / 2 : Math.max(Math.abs(p[at]! - (p[at - 1] ?? p[at]!)), Math.abs(p[at]! - (p[at + 1] ?? p[at]!)));
-  /** ...for a level held for more than a frame, its smallest: the hold is known to the frame between two like it. */
-  const besideLevel = (p: number[], level: number) => Math.min(...p.map((x, at) => (x === level ? beside(p, at) : Number.POSITIVE_INFINITY)));
-  const levels = periods.map((p) => {
-    const [lo, hi] = [Math.min(...p), Math.max(...p)];
-    return { lo, hi, loBy: besideLevel(p, lo), hiBy: besideLevel(p, hi) };
-  });
-  const first = levels[0]!;
-  const off = (get: (l: (typeof levels)[number]) => number, by: (l: (typeof levels)[number]) => number) => levels.some((l) => drifted(Math.abs(get(l) - get(first)) - by(l) - by(first), floor));
-  const swing = !off((l) => l.hi - l.lo, (l) => l.loBy + l.hiBy);
-  return swing && (unit === "deg" || (!off((l) => l.lo, (l) => l.loBy) && !off((l) => l.hi, (l) => l.hiBy)));
-}
-
-/**
- * The frames of `page` read with no input, as far as `frames` reach, when the loop sort needs them: the page plays input, it
- * has a first cause after load (`causeMs`), and a value moves at one steady speed to the end (steadyLoop asks whether it
- * moves so with no input too). One more page open, and only then. Otherwise undefined.
- */
-async function quietFrames(page: GatePage, frames: Frame[], causeMs: number | undefined): Promise<Frame[] | undefined> {
-  if (causeMs === undefined || !(causeMs > 0) || !Array.isArray(page.options?.input) || page.options.input.length === 0) return undefined;
-  if (!valueNames(frames).some((n) => steadyStep(frames, n) !== null)) return undefined;
-  const { input: _input, steppedInputRaw: _raw, ...rest } = page.options;
-  const quiet = await openPage(page.file, rest);
-  try {
-    return await quiet.frames(0, frames[frames.length - 1]!.ms);
-  } finally {
-    await quiet.close();
-  }
-}
-
-/**
- * The loops among the values of `frames`: loopNames' (onsets, steady speed) and every value periodicFor finds. This is
- * the one sort every rule reads (rolesOf), and the one that finds where a sequence ends (causedSpan). With a first cause
- * the steady speeds are judged against the page read with no input (quietFrames).
- */
-export async function loopSet(page: GatePage, frames: Frame[], cuts: number[], causeMs?: number): Promise<Set<string>> {
-  const { units } = await page.state();
-  const loops = loopNames(frames, [], cuts, causeMs, units, await quietFrames(page, frames, causeMs));
-  for (const name of valueNames(frames)) if (!loops.has(name) && (await periodicFor(page, name, units[name])) !== null) loops.add(name);
-  return loops;
-}
-
-/** What the choreo and sim rules do with a value: a loop may run forever, a position (px or deg) is a body, the rest are other. */
-export type Role = "loop" | "position" | "other";
-const roleMemo = new WeakMap<GatePage, Promise<Map<string, Role>>>();
-
-/**
- * Each value's role, read once per page from its frames over LOOP_SCAN_MS (a choreo or sim page: loopScanEnd) with the gate's input:
- * loopSet finds the loops, and a value in px or deg that is no loop is a position.
- */
-export function rolesOf(page: GatePage, ctx: RuleContext): Promise<Map<string, Role>> {
-  let memo = roleMemo.get(page);
-  if (!memo) {
-    memo = (async () => {
-      const frames = await page.frames(0, Math.max(loopScanEnd(ctx.causes ?? causesOf(ctx.input)), spanOf(ctx)));
-      const { units } = await page.state();
-      const loops = await loopSet(page, frames, ctx.cuts, firstCauseMs(ctx.causes ?? causesOf(ctx.input)));
-      return new Map(valueNames(frames).map((n): [string, Role] => [n, loops.has(n) ? "loop" : units[n] === "px" || units[n] === "deg" ? "position" : "other"]));
-    })();
-    roleMemo.set(page, memo);
-  }
-  return memo;
-}
-
-/** The loops among `roles`. */
-export const loopsIn = (roles: Map<string, Role>) => new Set([...roles].filter(([, r]) => r === "loop").map(([n]) => n));
+/** The loops on the page. */
+export const loopsOf = async (page: GatePage, ctx: RuleContext) => loopsIn(await motionFor(page, ctx));
 
 /** `rule`, run only on a page with a loop: a choreo or sim page's loops get the idle rules. */
-export function forLoops(rule: KindRule): KindRule {
-  return { name: rule.name, check: async (page, ctx) => (loopsIn(await rolesOf(page, ctx)).size > 0 ? rule.check(page, ctx) : []) };
+export function forLoops(rule: LiveRule): LiveRule {
+  return liveRule(rule.name, async (page, ctx) => ((await loopsOf(page, ctx)).size > 0 ? rule.start(page, ctx) : async () => []));
 }
 
 /**
@@ -618,12 +379,12 @@ export function forLoops(rule: KindRule): KindRule {
  * live, idle or scroll page: the input window. On a choreo or sim page: each cause's caused window,
  * from the cause to the end of the sequence it starts, pauses and loops not counted.
  */
-export async function exemptWindows(page: GatePage, frames: Frame[], ctx: RuleContext): Promise<[number, number][]> {
+async function exemptWindows(page: GatePage, frames: Frame[], ctx: RuleContext): Promise<[number, number][]> {
   if (!isCaused(ctx)) {
     const w = inputWindow(frames, ctx.input);
     return w ? [w] : [];
   }
-  return causedWindows(frames, ctx.causes ?? causesOf(ctx.input), loopsIn(await rolesOf(page, ctx)));
+  return causedWindows(frames, causesIn(ctx), (await loopsOf(page, ctx)));
 }
 
 /**
@@ -637,7 +398,7 @@ function carriedWindows(ctx: RuleContext): [number, number][] {
   const samples = ctx.input?.kind === "pointer" ? (ctx.input.samples as [number, number, number, ...number[]][]) : [];
   const drags = (c: Cause) =>
     samples.some((q) => q[0] >= c.startMs - 1e-6 && q[0] <= c.stopMs + 1e-6 && (q[1] !== c.at?.[0] || q[2] !== c.at?.[1]));
-  return (ctx.causes ?? causesOf(ctx.input)).filter((c) => c.kind === "scroll" || (c.kind === "press" && drags(c))).map((c) => [c.startMs, c.stopMs + FRAME_MS]);
+  return causesIn(ctx).filter((c) => c.kind === "scroll" || (c.kind === "press" && drags(c))).map((c) => [c.startMs, c.stopMs + FRAME_MS]);
 }
 
 /** The windows envelope leaves out: the input's on a live, idle or scroll page, carriedWindows on a choreo or sim page. */
@@ -648,93 +409,71 @@ const envelopeWindows = async (page: GatePage, frames: Frame[], ctx: RuleContext
  * An onset whose whole change is below its unit's tolerance floor is left out.
  * A pop is one frame that covers more than half of an onset's whole change. A pulse rises from
  * rest to a peak within 500 ms and then comes back toward where it started (a flash, a badge
- * pulse); ordinary moves, tweens, springs and loops have no attack bound, and neither has a checked extent (an edge of
- * many moving parts, from a bar's trace.json `extents`). A value whose starts
- * repeat at a fixed period (3 or more, within 1 frame, over 15 s) is a loop. Motion the input drives,
+ * pulse); ordinary moves, tweens, springs and loops have no attack bound. A loop
+ * (motion.ts) has no attack bound from the end of its lead-in on. Motion the input drives,
  * and motion that starts at a cut, are left out; on a choreo or sim page only a drag or a scroll burst drives it
  * (carriedWindows). A stepped value's pops are judged on its drawings, in lengths of its object (drawingJumps), and the
  * rest of the rule reads its pose line. On a live or scroll page the stepped values the input rule judges (inputLeads)
- * are left out from the input's first sample to the end of the raw window, where they rest after the input, so a step
+ * are left out from the press (a scroll page: the first sample) to the end of the raw window, where they rest after the input, so a step
  * the input rule reports is not reported again here; every other stepped value is judged there too.
  */
-const envelope: KindRule = {
-  name: "envelope",
-  async check(page, ctx) {
-    // Onsets inside the span are read on to their rest, up to SETTLE_MS past it, so a move the span cuts is whole.
-    const frames = await page.frames(0, spanOf(ctx) + SETTLE_MS);
-    const { units } = await page.state();
-    const out: string[] = [];
-    const flagged = new Set<string>();
-    let long: Onset[] | undefined;
-    const isDesigned = async (o: Onset) => {
-      if (isCaused(ctx) && loopsIn(await rolesOf(page, ctx)).has(o.name)) return true;
-      const loop = await periodicFor(page, o.name, units[o.name]);
-      return loop !== null && o.ms >= loop.leadMs - 1e-6;
-    };
-    const stepped = new Set(ctx.stepped ?? []);
-    // On an idle page a value that never comes to rest is read by the stillness of its own motion after its lead-in
-    // (driftOf), as the overshoot rule reads it: a big ease or spring at load would widen the whole series' tolerance
-    // until a slow drift's gentle turns read as holds, and each turn as a slow pulse.
-    // A pause in it that creeps too slowly to see still holds by the whole range's tolerance (onsets' `wide`).
-    const tolOf = (name: string, v: number[], fs: Frame[]): StillRead => {
-      if (ctx.kind !== "idle" || units[name] === "opacity" || stepped.has(name)) return { eps: stillTol(v) };
-      const drift = driftOf(fs, v);
-      return drift.endless ? { eps: drift.tol, wide: stillTol(v) } : { eps: stillTol(v) };
-    };
-    const isLoop = async (o: Onset) => {
-      if (await isDesigned(o)) return true;
-      if (!long) {
-        const lf = await page.frames(0, LOOP_SCAN_MS);
-        long = onsets(lf, await envelopeWindows(page, lf, ctx), ctx.cuts, (n, v) => tolOf(n, v, lf));
-      }
-      const starts = long.filter((x) => x.name === o.name && x.rising === o.rising).map((x) => x.ms);
-      if (starts.length < LOOP_STARTS) return false;
-      const gaps = starts.slice(1).map((t, k) => t - starts[k]!);
-      return Math.max(...gaps) - Math.min(...gaps) <= FRAME_MS + 1e-6;
-    };
-    const windows = await envelopeWindows(page, frames, ctx);
-    const caused = isCaused(ctx) ? await exemptWindows(page, frames, ctx) : [];
-    const extentSteps = await checkedExtents(page, ctx);
-    const reported = new Set(valueNames(frames));
-    const objects = stepped.size > 0 ? (await page.state()).objects : {};
-    const inputLeads = stepped.size > 0 && !isCaused(ctx) && ctx.input ? await (await KIND_RULES[ctx.kind]?.())?.inputLeads?.(page, ctx) : undefined;
-    for (const name of [...stepped].filter((n) => reported.has(n))) {
-      // `ms` is the frame before the step: the input rule judges the steps into frames inside its window.
-      const left = (ms: number) =>
-        inputLeads
-          ? inputLeads.names.includes(name) && ms + FRAME_MS >= inputLeads.window[0] - 1e-6 && ms + FRAME_MS <= inputLeads.window[1] + 1e-6
-          : windows.some((w) => ms + FRAME_MS >= w[0] - 1e-6 && ms <= w[1] + 1e-6);
-      const skip = (ms: number) => left(ms) || ctx.cuts.some((c) => c >= ms - FRAME_MS && c <= ms + 2 * FRAME_MS);
-      const pop = (await drawingJumps(page, name, objects, spanOf(ctx), units[name], ctx.kind === "scroll", skip))[0];
-      if (!pop) continue;
-      flagged.add(name);
-      const [at, L] = [round(pop.atMs), roundLengths(pop.lengths)];
-      const drawings = `${pop.drawings} drawing${pop.drawings === 1 ? "" : "s"}`;
-      out.push(
-        pop.kind === "spike"
-          ? `envelope: ${name} at ${at} ms jumps ${L} of its object's length in ${drawings}, ${roundLengths(pop.ratio)} times the drawings around it; that is a pop`
-          : pop.kind === "teleport"
-            ? `envelope: ${name} at ${at} ms jumps ${L} object lengths between two rests; that is a teleport`
-            : `envelope: ${name} at ${at} ms jumps ${L} object lengths and back in one drawing; that is a teleport`,
-      );
+const envelope = liveRule("envelope", async (page, ctx) => {
+  // Onsets inside the span are read on to their rest, up to SETTLE_MS past it, so a move the span cuts is whole.
+  const frames = await page.frames(0, spanOf(ctx) + SETTLE_MS);
+  const { units } = await page.state();
+  const out: string[] = [];
+  const flagged = new Set<string>();
+  const motion = await motionFor(page, ctx);
+  const stepped = new Set(ctx.stepped ?? []);
+  // A value that never comes to rest is read by the stillness of its own motion after its lead-in, as the loop sort and the
+  // overshoot rule read it. A pause in it that creeps too slowly to see still holds by the whole range's tolerance (`wide`).
+  const tolOf = (name: string, v: number[]): StillRead => {
+    const own = motion.get(name)?.endlessTol ?? null;
+    return own === null ? { eps: stillTol(v) } : { eps: own, wide: stillTol(v) };
+  };
+  // A loop's own starts, from the end of its lead-in. A cause starts a loop's lead-in too, so there it is the loop's as well.
+  const isLoop = (o: Onset) => {
+    const loop = motion.get(o.name)?.loop ?? null;
+    return loop !== null && (isCaused(ctx) || o.ms >= loop.leadMs - 1e-6);
+  };
+  const windows = await envelopeWindows(page, frames, ctx);
+  const caused = isCaused(ctx) ? await exemptWindows(page, frames, ctx) : [];
+  const reported = new Set(valueNames(frames));
+  const objects = stepped.size > 0 ? (await page.state()).objects : {};
+  const inputLeads = stepped.size > 0 && !isCaused(ctx) && ctx.input ? await (await KIND_RULES[ctx.kind]()).inputLeads?.(page, ctx) : undefined;
+  for (const name of [...stepped].filter((n) => reported.has(n))) {
+    // `ms` is the frame before the step: the input rule judges the steps into frames inside its window.
+    const left = (ms: number) =>
+      inputLeads
+        ? inputLeads.names.includes(name) && ms + FRAME_MS >= inputLeads.window[0] - 1e-6 && ms + FRAME_MS <= inputLeads.window[1] + 1e-6
+        : windows.some((w) => ms + FRAME_MS >= w[0] - 1e-6 && ms <= w[1] + 1e-6);
+    const skip = (ms: number) => left(ms) || cutAt(ctx.cuts, ms);
+    const pop = (await drawingJumps(page, name, objects, spanOf(ctx), units[name], ctx.kind === "scroll", skip))[0];
+    if (!pop) continue;
+    flagged.add(name);
+    const [at, L] = [round(pop.atMs), roundLengths(pop.lengths)];
+    const drawings = `${pop.drawings} drawing${pop.drawings === 1 ? "" : "s"}`;
+    out.push(
+      pop.kind === "spike"
+        ? `envelope: ${name} at ${at} ms jumps ${L} of its object's length in ${drawings}, ${roundLengths(pop.ratio)} times the drawings around it; that is a pop`
+        : pop.kind === "teleport"
+          ? `envelope: ${name} at ${at} ms jumps ${L} object lengths between two rests; that is a teleport`
+          : `envelope: ${name} at ${at} ms jumps ${L} object lengths and back in one drawing; that is a teleport`,
+    );
+  }
+  const tols = new Map(valueNames(frames).map((n) => [n, tolOf(n, series(frames, n))] as const));
+  for (const o of onsets(frames, windows, ctx.cuts, (n) => tols.get(n)!)) {
+    if (flagged.has(o.name) || o.ms > spanOf(ctx) + 1e-6) continue;
+    const inCause = caused.some((w) => o.ms + FRAME_MS >= w[0] - 1e-6 && o.ms <= w[1] + 1e-6);
+    const problems = await onsetProblems(page, frames, o, units[o.name], isLoop(o), stepped.has(o.name), inCause, ctx.cuts, o.eps ?? tols.get(o.name)!.eps);
+    if (problems.length > 0) {
+      flagged.add(o.name);
+      out.push(...problems.map((p) => `envelope: ${p}`));
     }
-    // A checked extent is read as its parts moved it: the jump of who is in its union, as a part comes back or goes gone, is left out.
-    const read = byMotion(frames, extentSteps);
-    const tols = new Map(valueNames(read).map((n) => [n, tolOf(n, series(read, n), read)] as const));
-    for (const o of onsets(read, windows, ctx.cuts, (n) => tols.get(n)!)) {
-      if (flagged.has(o.name) || o.ms > spanOf(ctx) + 1e-6) continue;
-      const inCause = caused.some((w) => o.ms + FRAME_MS >= w[0] - 1e-6 && o.ms <= w[1] + 1e-6);
-      const problems = await onsetProblems(page, read, o, units[o.name], isLoop, stepped.has(o.name), inCause, ctx.cuts, isDesigned, extentSteps.has(o.name), o.eps ?? tols.get(o.name)!.eps);
-      if (problems.length > 0) {
-        flagged.add(o.name);
-        out.push(...problems.map((p) => `envelope: ${p}`));
-      }
-    }
-    const gap = await realClockGap(page, { spanMs: spanOf(ctx), ...(ctx.input ? { drive: (live: GatePage) => driveInput(live, ctx.input!) } : {}) });
-    out.push(...gap.map((l) => `envelope: time step: ${l.replace(/^realClockGap: /, "")}`));
-    return out;
-  },
-};
+  }
+  const gap = await clockGapRun(page, { spanMs: spanOf(ctx), notes: ctx.notes, ...(ctx.input ? { input: ctx.input, drive: (live: GatePage) => driveInput(live, ctx.input!) } : {}) });
+  return Object.assign(async () => (await gap()).map((l) => `envelope: time step: ${l.replace(/^realClockGap: /, "")}`), { found: out });
+});
 
 /**
  * One stretch of a value moving one way: from `s` to its farthest point `ext`, in direction `d`. `dip` is where its
@@ -760,7 +499,7 @@ const GROWS = 3;
  * gives way to the next, where its pose line reaches it, from its raw frames `raw`. A slow drawing among slow ones
  * (threes into ones) holds nothing.
  */
-export function heldDrawings(raw: number[]): Set<number> {
+function heldDrawings(raw: number[]): Set<number> {
   const ps = poses(raw, stillTol(raw));
   const held = heldPoses(ps);
   return new Set(ps.slice(1).filter((_, k) => held[k]).map((p) => p.start));
@@ -782,7 +521,7 @@ export function heldDrawings(raw: number[]): Set<number> {
  */
 type Overshoot = { ms: number; by: number; move: number; x: number };
 
-function judgeChain(levels: Level[], held: boolean, floor: number, allow: (hit: Overshoot) => boolean, returns = true): Overshoot | null {
+function judgeChain(levels: Level[], held: boolean, floor: number, allow: (hit: Overshoot) => boolean, returns: boolean): Overshoot | null {
   const n = levels.length;
   const swing = (j: number) => Math.abs(levels[j]!.x - levels[j - 1]!.x);
   const cuts = [0];
@@ -840,43 +579,6 @@ function judgeChain(levels: Level[], held: boolean, floor: number, allow: (hit: 
 }
 
 /**
- * A value that never comes to rest (wind, water, a float of two sines) has no rest to pass. It never comes to rest when,
- * once it first moves, it never holds still for ENDLESS_HOLD_MS: a slow float's gentle turn holds still by the series'
- * own tolerance for 100 ms or so, and is no rest. ENDLESS_SLACK: in the first LOOP_LEAD_MS of such a run, a turn may
- * pass the range the run covers after it, its linear trend taken out (a cloud that drifts one way), by this share of
- * that range, as an early gust may; past that it is judged as a spring at load that runs into the drift.
- * ENDLESS_MIN_MS: the run must go on this long past its lead-in for that range to say anything.
- */
-export const ENDLESS_SLACK = 0.25;
-export const ENDLESS_MIN_MS = 2000;
-export const ENDLESS_HOLD_MS = 300;
-
-/**
- * The still tolerance of `v` (the series of `frames`) after its lead-in, LOOP_LEAD_MS past its first move, and whether
- * it never comes to rest read by that tolerance (neverRests). A big ease or spring at load widens the whole series'
- * tolerance (stillTol) until a slow drift's gentle turns would read as holds; this one is the drift's own.
- */
-export function driftOf(frames: Frame[], v: number[]): { tol: number; endless: boolean } {
-  const moved = v.findIndex((x) => Math.abs(x - v[0]!) > stillTol(v));
-  const from = moved < 0 ? -1 : frames.findIndex((f) => f.ms >= frames[moved]!.ms + LOOP_LEAD_MS - 1e-6);
-  const tol = from > 0 && v.length - from > 1 ? stillTol(v.slice(from)) : stillTol(v);
-  return { tol, endless: neverRests(v, tol) };
-}
-
-/** Whether `v` never holds still (steps within `eps`) for ENDLESS_HOLD_MS once it first moves. */
-export function neverRests(v: number[], eps: number): boolean {
-  const steps = Math.ceil(ENDLESS_HOLD_MS / FRAME_MS - 1e-6);
-  const first = v.findIndex((x) => Math.abs(x - v[0]!) > eps);
-  if (first < 0) return false;
-  let still = 0;
-  for (let i = first + 1; i < v.length; i++) {
-    still = Math.abs(v[i]! - v[i - 1]!) <= eps ? still + 1 : 0;
-    if (still >= steps) return false;
-  }
-  return true;
-}
-
-/**
  * The first overshoot in `v`. With `endless` (a value that never rests, neverRests), a hold ends a chain only after
  * ENDLESS_HOLD_MS, and the run the frames end on, when it goes on ENDLESS_MIN_MS past its lead-in, is no move to a rest:
  * its turns are not judged, but those in its lead-in that pass outside the range it covers after the lead-in (its
@@ -907,7 +609,7 @@ function overshootIn(frames: Frame[], v: number[], floor: number, eps: number, s
   const endlessAllow = (endMs: number): ((hit: Overshoot) => boolean) => {
     const leadEnd = frames[runFrom]!.ms + LOOP_LEAD_MS;
     if (!endless || endMs - leadEnd < ENDLESS_MIN_MS - 1e-6) return allow;
-    const at = frames.map((f, i) => i).filter((i) => i >= runFrom && frames[i]!.ms >= leadEnd - 1e-6);
+    const at = frames.map((_, i) => i).filter((i) => i >= runFrom && frames[i]!.ms >= leadEnd - 1e-6);
     // The run's linear trend after its lead-in (least squares), and how far it strays from it.
     const n = at.length;
     const mt = at.reduce((sum, i) => sum + frames[i]!.ms, 0) / n;
@@ -970,50 +672,14 @@ function overshootIn(frames: Frame[], v: number[], floor: number, eps: number, s
 }
 
 /** Inside a designed loop, a settle may pass its rest by at most this share of its move. */
-export const LOOP_OVERSHOOT = 0.5;
-
-type PeriodicMemo = { frames: Promise<Frame[]>; byName: Map<string, Promise<Periodic | null>> };
-const periodicMemo = new WeakMap<GatePage, PeriodicMemo>();
-/** The loops idleSpan's probe found, by file, for the rule page to take over (the seek frames are the same). */
-const probedLoops = new Map<string, PeriodicMemo>();
-
-function periodicMemoOf(page: GatePage): PeriodicMemo {
-  let memo = periodicMemo.get(page);
-  if (!memo) {
-    memo = { frames: page.frames(0, PERIODIC_SCAN_MS), byName: new Map() };
-    periodicMemo.set(page, memo);
-  }
-  return memo;
-}
-
-/**
- * Whether value `name` on `page` is a designed loop (periodic.ts), read once per page and value. A value that moves on by
- * a step each period (a staircase), or whose swing grows or shrinks each period, is a loop only when what it adds up to over
- * the read (`drift`) is within its unit's floor, or in deg, a hand that ticks round: in any other unit it is a move that
- * never stops, however small each period's step.
- */
-export function periodicFor(page: GatePage, name: string, unit: string | undefined): Promise<Periodic | null> {
-  const memo = periodicMemoOf(page);
-  let found = memo.byName.get(name);
-  if (!found) {
-    const frames = memo.frames;
-    found = frames.then(async (fs) => {
-      const floor = unitFloor(unit, rangeOf(series(fs, name)));
-      const loop = await periodicOf(page, fs, name, floor);
-      return loop && unit !== "deg" && drifted(loop.drift, floor) ? null : loop;
-    });
-    memo.byName.set(name, found);
-  }
-  return found;
-}
+const LOOP_OVERSHOOT = 0.5;
 
 /**
  * Overshoot: only motion a person caused may pass its rest and come back, and opacity never does.
  * Motion the input drives is left out, from the input's first sample until the page rests after
  * the last one (on a choreo or sim page, each caused window), and so are cuts. An opacity value is left out only until the input's last sample,
- * so the settle after a release is judged too. Below a unit's tolerance floor nothing is judged. A checked extent (an
- * edge of many moving parts, from a bar's trace.json `extents`) is left out. A designed loop
- * (periodicFor) may settle past its rest by up to LOOP_OVERSHOOT of its move, when each cycle holds still for
+ * so the settle after a release is judged too. Below a unit's tolerance floor nothing is judged. A designed loop
+ * (motion.ts) may settle past its rest by up to LOOP_OVERSHOOT of its move, when each cycle holds still for
  * REST_FRAMES frame steps; before its lead-in ends it is judged as any other motion (on a choreo or sim page, a move a
  * cause started: the lead-in of a loop a tap starts may pass its rest, as a spring does).
  */
@@ -1028,35 +694,33 @@ const overshoot: KindRule = {
     // An opacity value is left out only while the hand acts: to the input's last sample, or on a
     // choreo or sim page to each cause's stop.
     const opacityWins: [number, number][] = isCaused(ctx)
-      ? (ctx.causes ?? causesOf(ctx.input)).filter((c) => c.kind !== "load").map((c): [number, number] => [c.startMs, c.stopMs])
+      ? causesIn(ctx).filter((c) => c.kind !== "load").map((c): [number, number] => [c.startMs, c.stopMs])
       : wins.map((w): [number, number] => [w[0], lastSample ?? w[1]]);
-    const nearCut = (ms: number) => ctx.cuts.some((c) => c >= ms - FRAME_MS && c <= ms + 2 * FRAME_MS);
     const stepped = new Set(ctx.stepped ?? []);
     const raw = stepped.size > 0 ? await page.rawFrames(0, spanOf(ctx)) : [];
-    const extentSteps = await checkedExtents(page, ctx);
+    const motion = await motionFor(page, ctx);
     const out: string[] = [];
     for (const name of valueNames(frames)) {
-      // A checked extent turns when another part becomes the extreme one, not because a body passes its rest.
-      if (extentSteps.has(name)) continue;
       const v = series(frames, name);
       // A stepped value's frames are its pose line, which glides through a held drawing: its chains end there too.
       const holdAt = stepped.has(name) ? heldDrawings(series(raw, name)) : new Set<number>();
       const unit = units[name];
       const opacity = unit === "opacity";
       const floor = unitFloor(unit, rangeOf(v));
-      const loop = opacity ? null : await periodicFor(page, name, unit);
+      const { loop: loops = null, endlessTol = null } = motion.get(name) ?? {};
+      // A value at one steady speed has no cycles to settle in.
+      const loop = opacity || loops?.steadyStep !== null ? null : loops;
       // On a choreo or sim page a cause starts a loop's lead-in too (a spring that settles into a breath): from the cause that
       // started the loop until the loop starts, its move may pass its rest, as any move a person caused. A loop that moved
       // before the first cause is the page's own, and a tap in its lead-in does not make its spring the tap's.
       const born = loop && isCaused(ctx) ? firstMoveMs(frames, name) : null;
-      const starter = born === null ? undefined : (ctx.causes ?? causesOf(ctx.input)).filter((c) => c.kind !== "load" && c.startMs <= born + 2 * FRAME_MS + 1e-6).pop();
+      const starter = born === null ? undefined : causesIn(ctx).filter((c) => c.kind !== "load" && c.startMs <= born + 2 * FRAME_MS + 1e-6).pop();
       const lead: [number, number][] = loop && starter ? [[starter.startMs, loop.leadMs]] : [];
-      const skip = (ms: number) => nearCut(ms) || (opacity ? opacityWins : [...wins, ...lead]).some((w) => ms >= w[0] - FRAME_MS - 1e-6 && ms <= w[1] + 1e-6);
+      const skip = (ms: number) => cutAt(ctx.cuts, ms) || (opacity ? opacityWins : [...wins, ...lead]).some((w) => ms >= w[0] - FRAME_MS - 1e-6 && ms <= w[1] + 1e-6);
       // On an idle page a value that is no loop and never comes to rest has no rest to pass (overshootIn's `endless`),
-      // read against the stillness of its own motion after its lead-in (driftOf).
-      const { tol: driftTol, endless: never } = driftOf(frames, v);
-      const endless = ctx.kind === "idle" && !opacity && !loop && never;
-      const hit = overshootIn(frames, v, floor, endless ? driftTol : stillTol(v), skip, undefined, holdAt, !opacity, endless);
+      // read against the stillness of its own motion after its lead-in.
+      const endless = !loop && endlessTol !== null;
+      const hit = overshootIn(frames, v, floor, endless ? endlessTol : stillTol(v), skip, undefined, holdAt, !opacity, endless);
       if (!hit) continue;
       const passes = `overshoot: ${name} passes its rest by ${round(hit.by)} at ${round(hit.ms)} ms`;
       // A designed loop may settle past its rest by up to LOOP_OVERSHOOT of its move, when each cycle holds still.
@@ -1085,9 +749,9 @@ export function restFloors(frames: Frame[], units: Record<string, string>, loops
 
 /**
  * How far each value moves in one frame while the input plays (from a frame before its first sample to a frame after its
- * last), the most any frame step takes it. A live page reads the pointer once a frame, and the gate's pointer events
- * come on the wall clock, so the last move of the hand can reach a frame later than in the `?seek` run, or not at all: a value
- * the hand drives lands up to this far from where its `?seek` frames end (restApart's `slack`).
+ * last), the most any frame step takes it. A page that sleeps its loop until the press takes up the hand one frame late (its
+ * first frame has no time step), and wheel ticks come on the wall clock, so a value the input drives lands up to this far
+ * from where its `?seek` frames end (restApart's `slack`).
  */
 export function inputSlack(seek: Frame[], input: InputSamples | null): Record<string, number> {
   if (!input || input.samples.length === 0) return {};
@@ -1139,48 +803,90 @@ export function restApart(
  */
 export function sequenceWaitMs(seek: Frame[], loops: Set<string>, ctx: RuleContext): number {
   const end = lastMoveMs(seek, loops) ?? 0;
-  return end > loopScanEnd(ctx.causes ?? causesOf(ctx.input)) - REST_FRAMES * FRAME_MS + 1e-6 ? 0 : end;
+  return end > loopScanEnd(causesIn(ctx)) - REST_FRAMES * FRAME_MS + 1e-6 ? 0 : end;
+}
+
+/** What a live run shows once the page has come to rest: the rAF callbacks after it (null: not counted), its values, whether its screen still moves, and its console. */
+type RestRun = { rest: number | null; rafs: number | null; values: Record<string, number>; moves: boolean; console: string[] };
+const restRuns = new WeakMap<GatePage, Promise<RestRun>>();
+
+/** What the `?seek` frames say of the page's end: the loops it never rests from, and when its sequence ends. An idle page is read at its still frame, so it has neither. */
+type RestFacts = Awaited<ReturnType<typeof restFacts>>;
+async function restFacts(page: GatePage, ctx: RuleContext) {
+  const idle = ctx.kind === "idle";
+  const loops = idle ? new Set<string>() : (await loopsOf(page, ctx));
+  const seek = idle ? [] : await page.everyFrame(0, spanOf(ctx));
+  const state = await page.state();
+  const { units } = state;
+  // What the live page need not play: it is no part of the sequence it is waited for, nor of the rest it comes to.
+  const seekOnly = seekOnlyOf(state);
+  return { loops, seek, units, seekOnly, floors: restFloors(seek, units, loops), sequenceMs: idle ? 0 : sequenceWaitMs(seek, new Set([...loops, ...seekOnly]), ctx) };
+}
+
+/** The one live run that plays the input and waits for rest. loopStopsAtRest and consoleClean both read it. `fresh` plays it anew. */
+function restRun(page: GatePage, ctx: RuleContext, facts: RestFacts, fresh = false): Promise<RestRun> {
+  let run = restRuns.get(page);
+  if (!run || fresh) {
+    run = (async () => {
+      const { live, t0 } = await playLive(page, ctx.input, ctx.kind === "idle" ? { reducedMotion: true } : {});
+      try {
+        const rest = await untilRest(live, t0, facts);
+        // A loop keeps the clock running: on a page with one, the rest of the page resting is enough.
+        const rafs = rest === null || facts.loops.size > 0 ? null : await live.rafCountAfter(rest, 1000);
+        const { values } = await live.state();
+        return { rest, rafs, values, moves: rafs === 0 && (await stillMoving(live)).screen, console: live.console() };
+      } finally {
+        await live.close();
+      }
+    })();
+    restRuns.set(page, run);
+    // A run that threw says nothing of the page: whoever asks next plays it again.
+    const mine = run;
+    mine.catch(() => restRuns.get(page) === mine && restRuns.delete(page));
+  }
+  return run;
+}
+
+/**
+ * Whether the page comes to rest when nothing takes it off screen, for a rule that does take it off (resumes): it asks the
+ * one run loopStopsAtRest judges, once the frames that run needs are read.
+ */
+export async function restsOnScreen(page: GatePage, ctx: RuleContext): Promise<() => Promise<boolean>> {
+  const facts = await restFacts(page, ctx);
+  return async () => (await restRun(page, ctx, facts)).rest !== null;
 }
 
 /**
  * The loop stops at rest: 0 rAF callbacks in the second after rest. An idle page loops while it is on screen, so it is
  * checked at its still frame under reduced motion. On every other kind the page rests when every value but its loops
  * holds still after its sequence ends, as the `?seek` frames show it: a pause inside the sequence (a fade-out, a blank
- * beat, then the next element) is no rest. The gate drives the input, waits for the last move of the seek frames, then
+ * beat, then the next element) is no rest. restRun drives the input, waits for the last move of the seek frames, then
  * for rest (waitForRest: each value's total change over the last second within its floor, on a page with a loop too);
  * every value but the loops must then rest where the seek frames do (restApart). A page with a loop keeps its clock
- * running, and its kind's rules check that the loop pauses off screen.
+ * running, and its kind's rules check that the loop pauses off screen. With no loop, nothing on screen moves at rest either:
+ * a CSS animation runs with no rAF of the page's own.
  */
-const loopStopsAtRest: KindRule = {
-  name: "loopStopsAtRest",
-  async check(page, ctx) {
-    const idle = ctx.kind === "idle";
-    const loops = idle ? new Set<string>() : loopsIn(await rolesOf(page, ctx));
-    const seek = idle ? [] : await page.frames(0, spanOf(ctx));
-    const { units } = await page.state();
-    const sequenceEnd = idle ? 0 : sequenceWaitMs(seek, loops, ctx);
-    const live = await reopen(page, { seek: false, ...(idle ? { reducedMotion: true } : {}) });
-    try {
-      const t0 = performance.now();
-      if (!idle) await drive(live, ctx);
-      await sleep(Math.max(0, t0 + sequenceEnd - performance.now()));
-      const rest = await waitForRest(live, 5000, loops, restFloors(seek, units, loops));
-      if (rest === null) return [`loopStopsAtRest: the page is still moving 5 s after ${idle ? "it loads under reduced motion" : "the input ends"}`];
-      // A loop keeps the clock running: on a page with one, the rest of the page resting is enough.
-      if (loops.size === 0) {
-        const n = await live.rafCountAfter(rest, 1000);
-        if (n > 0) return [`loopStopsAtRest: ${n} rAF callbacks ran in the second after the page came to rest${idle ? " under reduced motion" : ""}`];
-      }
-      if (!idle) {
-        const apart = restApart((await live.state()).values, seek, loops, units, inputSlack(seek, ctx.input));
-        if (apart) return [`loopStopsAtRest: the live page comes to rest with ${apart.name} ${apart.live === null ? "never reported" : `at ${round(apart.live)}`}, where its ?seek frames end at ${round(apart.seek)}; the live loop stopped before its sequence ended`];
-      }
-      return [];
-    } finally {
-      await live.close();
-    }
-  },
-};
+export const loopStopsAtRest = liveRule("loopStopsAtRest", async (page, ctx) => {
+  const idle = ctx.kind === "idle";
+  const facts = await restFacts(page, ctx);
+  const judgedFrom = idle ? "it loads under reduced motion" : facts.sequenceMs > 0 ? "its sequence ends" : ctx.input ? "the input ends" : "it loads";
+  let played = false;
+  return async () => {
+    const again = played;
+    played = true;
+    const { rest, rafs, values, moves } = await restRun(page, ctx, facts, again);
+    if (rest === null) return [`loopStopsAtRest: the page is still moving 5 s after ${judgedFrom}`];
+    if (rafs) return [`loopStopsAtRest: ${rafs} rAF callbacks ran in the second after the page came to rest${idle ? " under reduced motion" : ""}`];
+    if (moves) return [`loopStopsAtRest: ${STILL_ON_SCREEN} after the page came to rest${idle ? " under reduced motion" : ""}, ${MOVES_UNREPORTED}`];
+    if (idle) return [];
+    const { seek, loops, seekOnly, units } = facts;
+    const apart = restApart(values, seek, new Set([...loops, ...seekOnly]), units, inputSlack(seek, ctx.input));
+    return apart ? [`loopStopsAtRest: the live page comes to rest with ${apart.name} ${apart.live === null ? "never reported" : `at ${round(apart.live)}`}, where its ?seek frames end at ${round(apart.seek)}; the live page stopped before its sequence ended, or ran past it`] : [];
+  };
+});
+
+const STILL_ON_SCREEN = "a part of the screen still moves";
+const MOVES_UNREPORTED = "while no value the page reports does; stop it, or name it in unjudged";
 
 const NOISY = /^(error|warning|assert|pageerror): /;
 
@@ -1190,32 +896,116 @@ const NOISY = /^(error|warning|assert|pageerror): /;
  * order. consoleClean leaves out this one warning. A page's own warning and every error still count.
  */
 export const BROWSER_NOTE = /^warning: \[\.WebGL-[^\]]*\]GL Driver Message \([^)]*\bPerformance\b/;
+/** The errors and warnings among a page's console lines, each once: a page may log one in every frame. */
+const noisyLines = (lines: string[]) => [...new Set(lines)].filter((m) => NOISY.test(m) && !BROWSER_NOTE.test(m));
 
-/** The console stays clean: no error, warning or uncaught error, on the `?seek` run or the live run. */
-const consoleClean: KindRule = {
-  name: "consoleClean",
-  async check(page, ctx) {
-    await page.frames(0, spanOf(ctx));
-    const live = await reopen(page, { seek: false });
+/** How often a live page's values are read while its input plays, in ms. */
+const LIVE_READ_MS = 15;
+/** An idle page never rests on screen, so its console is read after its live loop has run this long. */
+const IDLE_CONSOLE_MS = SPAN_MS;
+
+/** The console of a live run in normal motion, played to its end: to rest, or on an idle page for IDLE_CONSOLE_MS. */
+async function liveConsole(page: GatePage, ctx: RuleContext, facts: RestFacts): Promise<string[]> {
+  if (ctx.kind !== "idle") return (await restRun(page, ctx, facts)).console;
+  const { live } = await playLive(page, ctx.input);
+  try {
+    await sleep(IDLE_CONSOLE_MS);
+    return live.console();
+  } finally {
+    await live.close();
+  }
+}
+
+/**
+ * The console stays clean: no error, warning or uncaught error, on the `?seek` run or the live run, up to its end. The
+ * `?seek` page's console is read once the live run is over, so it holds an error that comes late (a failed load, a timer).
+ */
+const consoleClean = liveRule("consoleClean", async (page, ctx) => {
+  await page.frames(0, spanOf(ctx));
+  const facts = await restFacts(page, ctx);
+  const run = async () => {
+    const live = await liveConsole(page, ctx, facts);
+    const noisy = (lines: string[], run: string) => noisyLines(lines).map((m) => `consoleClean: ${m} (the ${run} run)`);
+    return [...noisy(page.console(), "?seek"), ...noisy(live, "live")];
+  };
+  // An error one run in two shows is an error: a second run may not talk it away.
+  return Object.assign(run, { once: true });
+});
+
+/** Reads a fresh copy of the page, opened with `options`, and closes it. */
+async function readOnce(page: GatePage, options: OpenOptions, read: (p: GatePage) => Promise<Frame[]>): Promise<Frame[]> {
+  const p = await reopen(page, options);
+  try {
+    return await read(p);
+  } finally {
+    await p.close();
+  }
+}
+
+/** What a page's own hook threw. Throws `e` on when it is anything else: that is the gate's to report. */
+function thrownInPage(e: unknown): string {
+  const own = /^page\.evaluate: ((?:\w*Error|Uncaught): .*)$/m.exec(e instanceof Error ? e.message : "");
+  if (!own) throw e;
+  return own[1]!;
+}
+
+/** Reads the page under `input` without reduced motion and with it, side by side: each is a `?seek` page of its own. */
+async function readBoth(page: GatePage, input: InputSamples, read: (p: GatePage) => Promise<Frame[]>, readReducedBy = read) {
+  const normal = readOnce(page, { input: input.samples, reducedMotion: false }, read);
+  return Promise.all([normal, readReduced(page, { input: input.samples }, normal, readReducedBy)]);
+}
+
+/** What the `?seek` frames of a page under reduced motion show: the lines, and for the live run the frames with the page's own input (null when they had another) and the console. */
+type ReducedRead = { lines: string[]; frames: Frame[] | null; heard: string[] };
+
+/**
+ * Reads the page under reduced motion with `read`. `faults` holds what the read itself shows: an error in that page's console,
+ * and each value of `normal` (the frames without reduced motion) that moves there and that it never reports, or that is not
+ * a finite number in a frame once it appears. Such a value is in `unread`: no other reduced-motion check can judge it, and none may take
+ * its silence for stillness. There are no frames when the page's own hook throws: `faults` says so, and nothing else can be judged.
+ */
+async function readReduced(page: GatePage, options: OpenOptions, normal: Frame[] | Promise<Frame[]>, read: (p: GatePage) => Promise<Frame[]>): Promise<{ frames: Frame[]; faults: string[]; unread: Set<string>; heard: string[] }> {
+  const p = await reopen(page, { ...options, reducedMotion: true });
+  try {
+    let frames: Frame[] = [];
+    let threw: string[] = [];
     try {
-      await drive(live, ctx);
-      await sleep(300);
-      return [
-        ...page.console().filter((m) => NOISY.test(m) && !BROWSER_NOTE.test(m)).map((m) => `consoleClean: ${m} (the ?seek run)`),
-        ...live.console().filter((m) => NOISY.test(m) && !BROWSER_NOTE.test(m)).map((m) => `consoleClean: ${m} (the live run)`),
-      ];
-    } finally {
-      await live.close();
+      frames = await read(p);
+    } catch (e) {
+      threw = [`reducedMotion: the page throws under reduced motion: ${thrownInPage(e)}`];
     }
-  },
-};
+    const without = await normal;
+    const { units } = await page.state();
+    // The console is read once: a line that comes later is in neither `faults` nor `heard`, so the live run still reports it.
+    const heard = p.console();
+    // A line the page logs without reduced motion too is for consoleClean to report.
+    const known = page.console();
+    const faults = noisyLines(heard).filter((m) => !known.includes(m)).map((m) => `reducedMotion: ${m} (the run under reduced motion)`);
+    if (threw.length > 0) return { frames, faults: [...threw, ...faults], unread: new Set(), heard };
+    const unread = new Set<string>();
+    for (const name of valueNames([...without, ...frames])) {
+      const bad = badFrame(frames, name);
+      if (bad === null) continue;
+      // A value that is bad without reduced motion too is for `values` to report. One that only this page has is not.
+      const known = badFrame(without, name);
+      if (known !== null && (known !== "never" || bad === "never")) continue;
+      // One that comes up and never moves, such as a count in a late toast, has no motion to reduce.
+      if (bad === "never" && !moves(series(without, name), units[name])) continue;
+      unread.add(name);
+      faults.push(bad === "never" ? `reducedMotion: ${name} is never reported under reduced motion, so nothing shows where it rests` : `reducedMotion: ${name} is ${bad.is} at ${round(bad.ms)} ms under reduced motion; a value the page reports is a finite number in every frame once it appears`);
+    }
+    return { frames, faults, unread, heard };
+  } finally {
+    await p.close();
+  }
+}
 
 /**
  * Two states are the same when every value sits within 2% of its range (at least 0.001). A value that comes back on
  * screen each time it moves on by a whole turn or step (`wraps`: 360 for an angle, a ticking loop's step) is compared
  * modulo each, within 2% of its range or of that turn, the less.
  */
-function sameState(a: Record<string, number>, b: Record<string, number>, ranges: Map<string, number>, wraps: (n: string) => number[] = () => []): boolean {
+function sameState(a: Record<string, number>, b: Record<string, number>, ranges: Map<string, number>, wraps: (n: string) => number[]): boolean {
   return [...ranges].every(([n, r]) => {
     const d = (a[n] ?? Number.NaN) - (b[n] ?? Number.NaN);
     if (Math.abs(d) <= Math.max(1e-3, 0.02 * r)) return true;
@@ -1227,9 +1017,9 @@ function sameState(a: Record<string, number>, b: Record<string, number>, ranges:
 const turns = (units: Record<string, string>) => (n: string) => (units[n] === "deg" ? [360] : []);
 
 /** Under reduced motion, a value on a scroll page takes at most this many still states over the sweep. */
-export const STILL_STATES_MAX = 6;
+const STILL_STATES_MAX = 6;
 /** Under reduced motion, an opacity value on a scroll page may reach its new state by a fade this long, at most. */
-export const REDUCED_FADE_MS = 300;
+const REDUCED_FADE_MS = 300;
 /** The sweep scrolls this far in each step, one step every SWEEP_STEP_FRAMES frames. */
 const SWEEP_STEP_PX = 50;
 const SWEEP_STEP_FRAMES = 2;
@@ -1267,29 +1057,17 @@ function movedByInput(normal: Frame[], bare: Frame[], name: string, within: (f: 
   return normal.filter(within).some((f) => Math.abs((f.values[name] ?? Number.NaN) - (alone.get(f.ms) ?? Number.NaN)) > gap);
 }
 
-/** `page`'s frames from 0 to `toMs` ms, read with no input. */
-async function bareFrames(page: GatePage, toMs: number): Promise<Frame[]> {
-  const bare = await reopen(page, { input: [] });
-  try {
-    return await bare.frames(0, toMs);
-  } finally {
-    await bare.close();
-  }
-}
-
 /** `ranges` without the loops: a loop has no start or end state to show, so the blank-start check leaves it out. */
 const withoutLoops = (ranges: Map<string, number>, loops: Set<string>) => new Map([...ranges].filter(([n]) => !loops.has(n)));
 
 /**
- * The values of the loop `n` over one period of its swing: the page's frames over one period from when its lead-in ends
- * (periodicFor), or, for a loop periodicFor does not find, the later half of `normal`.
+ * The values of the loop `n` over one period of its swing, from when its lead-in ends. A loop with no period (one steady
+ * speed) has the later half of `normal`.
  */
-async function swingOf(page: GatePage, normal: Frame[], n: string, units: Record<string, string>): Promise<number[]> {
-  const found = await periodicFor(page, n, units[n]);
-  const frames = found
-    ? (await periodicMemoOf(page).frames).filter((f) => f.ms >= found.leadMs - 1e-6 && f.ms <= found.leadMs + found.periodMs + 1e-6)
-    : normal.filter((f) => f.ms >= (normal[normal.length - 1]?.ms ?? 0) / 2);
-  return frames.map((f) => f.values[n] ?? Number.NaN);
+export async function swingOf(page: GatePage, normal: Frame[], n: string, loop: Loop): Promise<number[]> {
+  const { leadMs, periodMs } = loop;
+  const frames = periodMs === null ? normal.filter((f) => f.ms >= (normal[normal.length - 1]?.ms ?? 0) / 2) : await page.frames(0, leadMs + periodMs + FRAME_MS);
+  return frames.filter((f) => periodMs === null || (f.ms >= leadMs - 1e-6 && f.ms <= leadMs + periodMs + 1e-6)).map((f) => f.values[n] ?? Number.NaN);
 }
 
 /**
@@ -1297,23 +1075,22 @@ async function swingOf(page: GatePage, normal: Frame[], n: string, units: Record
  * (steadyStep) is left out unless it came to its speed from a faster one (neverFasterThan: a slide-on that comes to a slow
  * drift, an entrance whose last 500 ms look like a marquee's). A hand that turns on in deg is left out: it comes back after
  * a turn. Any other loop is left out when its start state lies inside its own swing, within the tolerance sameState allows:
- * the page's frames over one period from when its lead-in ends (periodicFor), or, for a loop periodicFor does not find,
- * the later half of `normal`. A loop whose swing no frames hold is left out too, since its swing is not known. A value
+ * the page's frames over one period from when its lead-in ends. A loop whose swing no frames hold is left out too, since its swing is not known. A value
  * that fades in from 0 and then glows starts outside its swing: it is an entrance, though it loops after.
  */
-async function restingLoops(page: GatePage, normal: Frame[], loops: Set<string>, units: Record<string, string>, ranges: Map<string, number>): Promise<Set<string>> {
+async function restingLoops(page: GatePage, ctx: RuleContext, normal: Frame[], units: Record<string, string>, ranges: Map<string, number>): Promise<Set<string>> {
   const out = new Set<string>();
-  for (const n of loops) {
-    const drift = steadyStep(normal, n);
-    if (drift !== null) {
-      if (neverFasterThan(normal, n, drift)) out.add(n);
+  for (const [n, { loop }] of await motionFor(page, ctx)) {
+    if (!loop) continue;
+    if (loop.steadyStep !== null) {
+      if (neverFasterThan(normal, n, loop.steadyStep)) out.add(n);
       continue;
     }
     if (units[n] === "deg") {
       out.add(n);
       continue;
     }
-    const v = await swingOf(page, normal, n, units);
+    const v = await swingOf(page, normal, n, loop);
     const [lo, hi, start] = [Math.min(...v), Math.max(...v), normal[0]?.values[n] ?? Number.NaN];
     const tol = Math.max(1e-3, 0.02 * (ranges.get(n) ?? 0));
     if (v.length === 0 || !Number.isFinite(lo + hi + start) || (start >= lo - tol && start <= hi + tol)) out.add(n);
@@ -1327,13 +1104,30 @@ async function restingLoops(page: GatePage, normal: Frame[], loops: Set<string>,
  * callers leave the loops out (withoutLoops).
  */
 function blankStill(normal: Frame[], reduced: Frame[], ranges: Map<string, number>, wraps: (n: string) => number[]): string[] {
-  const same = (a: Record<string, number>, b: Record<string, number>) => sameState(a, b, ranges, wraps);
   const start = normal[0]?.values ?? {};
+  // A value that appears later has no start state, and says nothing of the others'.
+  const judged = new Map([...ranges].filter(([n]) => Number.isFinite(start[n])));
+  const same = (a: Record<string, number>, b: Record<string, number>) => sameState(a, b, judged, wraps);
   const left = normal.findIndex((f) => !same(f.values, start));
   const blank = left >= 0 && normal.slice(left).every((f) => !same(f.values, start));
   const still = reduced[reduced.length - 1]?.values;
   return blank && still && same(still, start) ? ["reducedMotion: the still frame under reduced motion is the blank start state; show the end state instead"] : [];
 }
+
+/**
+ * The first step of `v` (a value of the reduced-motion frames `rf`) that is late: it moves by more than `eps` and no input
+ * change falls in its own frame or the one before. Returns when the step starts, or null. `first` is the frame the first
+ * judged step ends at. `allows` excuses a step for a reason of its kind's own: it gets the step's start and end, and the value it lands on.
+ */
+function lateStep(rf: Frame[], v: number[], eps: number, changes: number[], first: number, allows: (a: number, b: number, x: number) => boolean = () => false): number | null {
+  for (let i = first; i < rf.length; i++) {
+    if (!(Math.abs(v[i]! - v[i - 1]!) > eps)) continue;
+    const [a, b] = [rf[i - 1]!.ms, rf[i]!.ms];
+    if (!changes.some((c) => c > a - FRAME_MS - 1e-6 && c <= b + 1e-6) && !allows(a, b, v[i]!)) return a;
+  }
+  return null;
+}
+const movesLate = (name: string, ms: number) => `reducedMotion: ${name} still moves at ${round(ms)} ms, more than one frame after the input last changed; under reduced motion the target is reached in 1 frame`;
 
 /**
  * Reduced motion on a scroll page: stepped states. The gate sweeps the page down to its end and back (sweepInput), once
@@ -1342,29 +1136,22 @@ function blankStill(normal: Frame[], reduced: Frame[], ranges: Map<string, numbe
  * REDUCED_FADE_MS at most for an opacity value. A continuous scroll-linked zoom or parallax fails. A value that, each
  * time it moves, lands on the scroll position (within one frame) is the scroll itself and is not judged.
  */
-async function steppedStates(page: GatePage, ctx: RuleContext): Promise<string[]> {
+async function steppedStates(page: GatePage, ctx: RuleContext): Promise<ReducedRead> {
   const maxY = await page.page.evaluate(() => Math.max(0, document.documentElement.scrollHeight - innerHeight));
-  if (maxY < SWEEP_STEP_PX) return [`reducedMotion: the page scrolls ${round(maxY)} px; the reduced-motion sweep needs ${SWEEP_STEP_PX} px or more`];
+  if (maxY < SWEEP_STEP_PX) return { lines: [`reducedMotion: the page scrolls ${round(maxY)} px; the reduced-motion sweep needs ${SWEEP_STEP_PX} px or more`], frames: null, heard: [] };
   const sweep = sweepInput(ctx.input ? inputSpan(ctx.input).start : INPUT_START_MS, maxY);
   const { start, end } = inputSpan(sweep);
-  const run = async (reducedMotion: boolean) => {
-    const p = await reopen(page, { input: sweep.samples, reducedMotion });
-    try {
-      return await p.frames(0, end + SETTLE_MS);
-    } finally {
-      await p.close();
-    }
-  };
-  const normal = await run(false);
-  const rf = await run(true);
+  const read = (p: GatePage) => p.frames(0, end + SETTLE_MS);
+  const [normal, { frames: rf, faults, unread, heard }] = await readBoth(page, sweep, read);
+  if (rf.length === 0) return { lines: faults, frames: rf, heard };
   const { units } = await page.state();
-  const loops = loopsIn(await rolesOf(page, ctx));
-  const names = valueNames([...normal, ...rf]);
+  const loops = (await loopsOf(page, ctx));
+  const names = valueNames([...normal, ...rf]).filter((n) => !unread.has(n));
   const ranges = new Map(names.map((n) => [n, Math.max(rangeOf(series(normal, n)), rangeOf(series(rf, n)))]));
   const scrollAt = (ms: number) => [...sweep.samples].reverse().find((q) => q[0] <= ms + 1e-6)?.[1] ?? 0;
   const changes = inputChanges(sweep);
   const inSweep = (f: Frame) => f.ms >= start - 1e-6 && f.ms <= end + SETTLE_MS + 1e-6;
-  const out: string[] = [];
+  const out = [...faults];
   for (const n of names) {
     const v = series(rf, n);
     const eps = stillEps(ranges.get(n)!);
@@ -1373,17 +1160,9 @@ async function steppedStates(page: GatePage, ctx: RuleContext): Promise<string[]
     if (moves.some(Boolean) && moves.every((m, i) => !m || near(v[i]!, rf[i]!.ms))) continue;
     const fade = units[n] === "opacity";
     // Each move lands within one frame of a scroll change, or within a short fade of one.
-    for (let i = 1; i < rf.length; i++) {
-      if (!moves[i]) continue;
-      const [a, b] = [rf[i - 1]!.ms, rf[i]!.ms];
-      const ok = changes.some((c) => c <= b + 1e-6 && (fade ? b - c <= REDUCED_FADE_MS + 1e-6 : c > a - FRAME_MS - 1e-6));
-      if (ok) continue;
-      out.push(
-        fade
-          ? `reducedMotion: ${n} still fades at ${round(a)} ms, more than ${REDUCED_FADE_MS} ms after the scroll last changed; under reduced motion a fade is short`
-          : `reducedMotion: ${n} still moves at ${round(a)} ms, more than one frame after the input last changed; under reduced motion the target is reached in 1 frame`,
-      );
-      break;
+    const late = lateStep(rf, v, eps, changes, 1, (_, b) => fade && changes.some((c) => c <= b + 1e-6 && b - c <= REDUCED_FADE_MS + 1e-6));
+    if (late !== null) {
+      out.push(fade ? `reducedMotion: ${n} still fades at ${round(late)} ms, more than ${REDUCED_FADE_MS} ms after the scroll last changed; under reduced motion a fade is short` : movesLate(n, late));
     }
     // A few still states, not a continuous scroll-linked change.
     const tol = Math.max(1e-3, 0.02 * ranges.get(n)!);
@@ -1398,14 +1177,14 @@ async function steppedStates(page: GatePage, ctx: RuleContext): Promise<string[]
     const answers = (frames: Frame[]) => rangeOf(frames.filter(inSweep).map((f) => f.values[n] ?? Number.NaN)) > eps;
     if (!loops.has(n) && answers(normal) && !answers(rf)) out.push(`reducedMotion: ${n} answers the input without reduced motion, but not with it; input still answers under reduced motion`);
   }
-  out.push(...blankStill(normal, rf, withoutLoops(ranges, await restingLoops(page, normal, loops, units, ranges)), turns(units)));
-  return out;
+  out.push(...blankStill(normal, rf, withoutLoops(ranges, await restingLoops(page, ctx, normal, units, ranges)), turns(units)));
+  return { lines: out, frames: null, heard };
 }
 
 /** Under reduced motion a choreo or sim page shows a state held at least this long, away from its start, in a sequence that comes back. */
-export const HOLD_SHOWN_MS = 500;
+const HOLD_SHOWN_MS = 500;
 /** The reduced-motion check on a choreo or sim page plays the last cause once more this long after its sequence ends. */
-export const REDUCED_REPEAT_MS = 500;
+const REDUCED_REPEAT_MS = 500;
 
 /** A value's value at the last frame at or before `ms`. */
 const valueAt = (frames: Frame[], ms: number, n: string) => [...frames].reverse().find((f) => f.ms <= ms + 1e-6)?.values[n] ?? Number.NaN;
@@ -1454,52 +1233,46 @@ function heldStates(normal: Frame[], windows: [number, number][], names: string[
  *   and leave it in one frame, onto the sequence's end, from when the hold ends until the sequence ends.
  * The blank-start check reads the run up to the repeat.
  */
-async function causedReduced(page: GatePage, ctx: RuleContext): Promise<string[]> {
-  const loops = loopsIn(await rolesOf(page, ctx));
+async function causedReduced(page: GatePage, ctx: RuleContext): Promise<ReducedRead> {
+  const loops = (await loopsOf(page, ctx));
   const { units } = await page.state();
-  const causes = ctx.causes ?? causesOf(ctx.input);
+  const causes = causesIn(ctx);
   const last = causes[causes.length - 1]!;
-  const at = (lastMoveMs(await page.frames(0, spanOf(ctx)), loops) ?? last.stopMs) + REDUCED_REPEAT_MS;
+  const at = (lastMoveMs(await page.everyFrame(0, spanOf(ctx)), loops) ?? last.stopMs) + REDUCED_REPEAT_MS;
   const input = repeatCause(ctx.input, last, at);
   const to = at + spanOf(ctx) - last.startMs;
-  const run = async (reducedMotion: boolean) => {
-    const p = await reopen(page, { input: input.samples, reducedMotion });
-    try {
-      return await p.frames(0, to);
-    } finally {
-      await p.close();
-    }
-  };
-  const normal = await run(false);
-  const rf = await run(true);
-  const all = valueNames([...normal, ...rf]);
+  // Under reduced motion a stepped value is read raw: its pose line would spread a change of one frame over a drawing.
+  const [normal, { frames: rf, faults, unread, heard }] = await readBoth(page, input, (p) => p.frames(0, to), (p) => p.rawFrames(0, to));
+  if (rf.length === 0) return { lines: faults, frames: rf, heard };
+  const all = valueNames([...normal, ...rf]).filter((n) => !unread.has(n));
   const names = all.filter((n) => !loops.has(n));
   const ranges = new Map(all.map((n) => [n, Math.max(rangeOf(series(normal, n)), rangeOf(series(rf, n)))]));
   const tol = (n: string) => Math.max(unitFloor(units[n], ranges.get(n)!), 0.02 * ranges.get(n)!);
   const windows = causedWindows(normal, causesOf(input), loops);
   const held = heldStates(normal, windows, names, ranges, tol);
   const changes = inputChanges(input);
-  const out: string[] = [];
+  const out = [...faults];
   for (const n of all) {
     const v = series(rf, n);
     const eps = stillEps(ranges.get(n)!);
-    for (let i = 1; i + 1 < rf.length; i++) {
-      if (!(Math.abs(v[i + 1]! - v[i]!) > eps)) continue;
-      const [a, b] = [rf[i]!.ms, rf[i + 1]!.ms];
-      if (changes.some((c) => c > a - FRAME_MS - 1e-6 && c <= b + 1e-6)) continue;
-      // The reduced path may enter a held state in one frame, from its cause until it holds, and leave it in one frame,
-      // onto the sequence's end, from when it stops holding until the sequence ends.
-      const lands = (h: Held, to: number) => h.name === n && Math.abs(v[i + 1]! - to) <= tol(n);
-      if (held.some((h) => lands(h, h.level) && a >= h.cause - FRAME_MS - 1e-6 && a <= h.from + 1e-6)) continue;
-      if (held.some((h) => lands(h, h.endLevel) && a >= h.to - 2 * FRAME_MS - 1e-6 && a <= h.end + 1e-6)) continue;
-      out.push(`reducedMotion: ${n} still moves at ${round(a)} ms, more than one frame after the input last changed; under reduced motion the target is reached in 1 frame`);
-      break;
-    }
+    // The reduced path may enter a held state in one frame, from its cause until it holds, and leave it in one frame,
+    // onto the sequence's end, from when it stops holding until the sequence ends.
+    const own = held.filter((h) => h.name === n);
+    const late = lateStep(rf, v, eps, changes, 2, (a, _, x) => {
+      const lands = (level: number) => Math.abs(x - level) <= tol(n);
+      return own.some(
+        (h) =>
+          (lands(h.level) && a >= h.cause - FRAME_MS - 1e-6 && a <= h.from + 1e-6) ||
+          (lands(h.endLevel) && a >= h.to - 2 * FRAME_MS - 1e-6 && a <= h.end + 1e-6),
+      );
+    });
+    if (late !== null) out.push(movesLate(n, late));
   }
   for (const n of names) {
     for (const [s, e] of windows) {
       const [nv, rv] = [valueAt(normal, e, n), valueAt(rf, e, n)];
-      if (Math.abs(nv - rv) <= tol(n)) continue;
+      // A value that neither page has yet, a toast's before it comes, is the same in both.
+      if (Math.abs(nv - rv) <= tol(n) || (Number.isNaN(nv) && Number.isNaN(rv))) continue;
       const again = s >= at - 1e-6 ? `the cause played again at ${round(s)} ms` : `the cause at ${round(s)} ms`;
       out.push(`reducedMotion: ${n} rests at ${round(rv)} after ${again} under reduced motion, and at ${round(nv)} without it; reduced motion shows the sequence's end state`);
       break;
@@ -1509,74 +1282,194 @@ async function causedReduced(page: GatePage, ctx: RuleContext): Promise<string[]
     if (missed) out.push(`reducedMotion: ${n} holds at ${round(missed.level)} from ${round(missed.from)} to ${round(missed.to)} ms after the cause at ${round(missed.cause)} ms and comes back, but not under reduced motion; reduced motion shows a held state too`);
   }
   const before = (fs: Frame[]) => fs.filter((f) => f.ms < at - 1e-6);
-  out.push(...blankStill(before(normal), before(rf), withoutLoops(ranges, await restingLoops(page, before(normal), loops, units, ranges)), turns(units)));
-  return out;
+  out.push(...blankStill(before(normal), before(rf), withoutLoops(ranges, await restingLoops(page, ctx, before(normal), units, ranges)), turns(units)));
+  // The live page plays no repeat, so its frames say what that page should do only up to there.
+  return { lines: out, frames: rf.filter((f) => f.ms < at - 1e-6), heard };
 }
 
 /**
- * Reduced motion: input still answers, the target is reached in 1 frame, and the still frame is not
+ * Reduced motion, as the `?seek` frames show it: input still answers, the target is reached in 1 frame, and the still frame is not
  * the blank start state. A choreo or sim page has its own check (causedReduced). The blank start state is a start the page leaves and never comes back to
  * without reduced motion (an entrance). A scroll page instead moves between stepped states (steppedStates).
  */
-export const reducedMotion: KindRule = {
-  name: "reducedMotion",
-  async check(page, ctx) {
-    if (ctx.kind === "scroll") return steppedStates(page, ctx);
-    if (isCaused(ctx)) return causedReduced(page, ctx);
-    const normal = await page.frames(0, spanOf(ctx));
-    const reduced = await reopen(page, { reducedMotion: true });
-    let rf: Frame[];
-    try {
-      // An idle page has no input, so under reduced motion nothing moves after its first frame: read it as long as
-      // its loops are looked for, so a motion that starts late is seen.
-      rf = await reduced.frames(0, ctx.kind === "idle" ? Math.max(spanOf(ctx), PERIODIC_SCAN_MS) : spanOf(ctx));
-    } finally {
-      await reduced.close();
-    }
-    const out: string[] = [];
-    const { units } = await page.state();
-    const loops = loopsIn(await rolesOf(page, ctx));
-    const names = valueNames([...normal, ...rf]);
-    const ranges = new Map(names.map((n) => [n, Math.max(rangeOf(series(normal, n)), rangeOf(series(rf, n)))]));
-    const changes = inputChanges(ctx.input);
+export async function reducedFrames(page: GatePage, ctx: RuleContext): Promise<ReducedRead> {
+  if (ctx.kind === "scroll") return steppedStates(page, ctx);
+  if (isCaused(ctx)) return causedReduced(page, ctx);
+  const normal = await page.frames(0, spanOf(ctx));
+  // An idle page has no input, so under reduced motion nothing moves after its first frame: read it as long as
+  // its loops are looked for, so a motion that starts late is seen.
+  const { frames: rf, faults, unread, heard } = await readReduced(page, {}, normal, (p) => p.frames(0, ctx.kind === "idle" ? Math.max(spanOf(ctx), PERIODIC_SCAN_MS) : spanOf(ctx)));
+  if (rf.length === 0) return { lines: faults, frames: rf, heard };
+  const out = [...faults];
+  const { units } = await page.state();
+  const loops = (await loopsOf(page, ctx));
+  const names = valueNames([...normal, ...rf]).filter((n) => !unread.has(n));
+  const ranges = new Map(names.map((n) => [n, Math.max(rangeOf(series(normal, n)), rangeOf(series(rf, n)))]));
+  const changes = inputChanges(ctx.input);
+  for (const n of names) {
+    const late = lateStep(rf, series(rf, n), stillEps(ranges.get(n)!), changes, 2);
+    if (late !== null) out.push(movesLate(n, late));
+  }
+  if (ctx.input) {
+    const { start, end } = inputSpan(ctx.input);
+    const moves = (frames: Frame[], n: string) => {
+      const inSpan = frames.filter((f) => f.ms >= start - 1e-6 && f.ms <= end + FRAME_MS + 1e-6).map((f) => f.values[n] ?? Number.NaN);
+      return rangeOf(inSpan) > stillEps(ranges.get(n)!);
+    };
+    const inSpan = (f: Frame) => f.ms >= start - 1e-6 && f.ms <= end + FRAME_MS + 1e-6;
+    let bare: Promise<Frame[]> | undefined;
     for (const n of names) {
-      const v = series(rf, n);
-      const eps = stillEps(ranges.get(n)!);
-      for (let i = 1; i + 1 < rf.length; i++) {
-        if (!(Math.abs(v[i + 1]! - v[i]!) > eps)) continue;
-        const [a, b] = [rf[i]!.ms, rf[i + 1]!.ms];
-        if (changes.some((c) => c > a - FRAME_MS - 1e-6 && c <= b + 1e-6)) continue;
-        out.push(`reducedMotion: ${n} still moves at ${round(a)} ms, more than one frame after the input last changed; under reduced motion the target is reached in 1 frame`);
-        break;
+      if (!moves(normal, n) || moves(rf, n)) continue;
+      if (loops.has(n)) {
+        bare ??= quietRead(page, normal[normal.length - 1]!.ms);
+        if (!movedByInput(normal, await bare, n, inSpan, stillEps(ranges.get(n)!), rangeOf(await swingOf(page, normal, n, (await motionFor(page, ctx)).get(n)!.loop!)))) continue;
       }
+      out.push(`reducedMotion: ${n} answers the input without reduced motion, but not with it; input still answers under reduced motion`);
     }
-    if (ctx.input) {
-      const { start, end } = inputSpan(ctx.input);
-      const moves = (frames: Frame[], n: string) => {
-        const inSpan = frames.filter((f) => f.ms >= start - 1e-6 && f.ms <= end + FRAME_MS + 1e-6).map((f) => f.values[n] ?? Number.NaN);
-        return rangeOf(inSpan) > stillEps(ranges.get(n)!);
-      };
-      const inSpan = (f: Frame) => f.ms >= start - 1e-6 && f.ms <= end + FRAME_MS + 1e-6;
-      let bare: Promise<Frame[]> | undefined;
-      for (const n of names) {
-        if (!moves(normal, n) || moves(rf, n)) continue;
-        if (loops.has(n)) {
-          bare ??= bareFrames(page, normal[normal.length - 1]!.ms);
-          if (!movedByInput(normal, await bare, n, inSpan, stillEps(ranges.get(n)!), rangeOf(await swingOf(page, normal, n, units)))) continue;
-        }
-        out.push(`reducedMotion: ${n} answers the input without reduced motion, but not with it; input still answers under reduced motion`);
-      }
-    }
-    // A loop has no start or end state to show: the blank-start check leaves it out, a ticking hand and a marquee with it.
-    out.push(...blankStill(normal, rf, withoutLoops(ranges, await restingLoops(page, normal, loops, units, ranges)), turns(units)));
-    return out;
-  },
-};
+  }
+  // A loop has no start or end state to show: the blank-start check leaves it out, a ticking hand and a marquee with it.
+  out.push(...blankStill(normal, rf, withoutLoops(ranges, await restingLoops(page, ctx, normal, units, ranges)), turns(units)));
+  return { lines: out, frames: rf, heard };
+}
+
+/** The live page under reduced motion is read this long after its input, in ms: past a short fade. */
+const REDUCED_LIVE_MS = 500;
+/** A value that answers the end of the input in one frame has done so this many frames after it. */
+const REDUCED_ANSWER_FRAMES = 3;
+/** The `?seek` frames are read this much further, in ms: the live page is looked at a while after its wait. */
+const REDUCED_AFTER_MS = 1000;
+/** What the `?seek` frames show for less than this many ms, an answer or a value, may fall between two reads of a live page. */
+const ANSWER_SEEN_MS = 150;
+
+/** The values of the live page without reduced motion: at its rest, or on an idle page just after its load. */
+async function liveValues(page: GatePage, ctx: RuleContext, facts: RestFacts): Promise<Record<string, number>> {
+  if (ctx.kind !== "idle") return (await restRun(page, ctx, facts)).values;
+  const live = await openPage(page.file, { ...page.options, seek: false });
+  try {
+    await sleep(ANSWER_SEEN_MS);
+    return (await live.state()).values;
+  } finally {
+    await live.close();
+  }
+}
 
 /**
- * Stepped values (a bar's trace.json `stepped`): each must be a value the page reports, it must change over the
- * span, and it must move an object in `__state().objects`, whose length its drawings are judged in. A frozen value
- * marked stepped would hide nothing, but it marks nothing either.
+ * The live page under reduced motion, played once with the page's input. `?seek` starts no live loop and no listener need
+ * work there, so its frames do not show a page that throws in its live start, or one that never listens. The `?seek` frames
+ * under reduced motion say what it should do. It fails for an error in that page's console, for a value that is no finite
+ * number live or that live never reports, for a value that answers the input under `?seek` and never moves live, for one that
+ * still moves live at the end where `?seek` holds it, and for a screen that still moves then (unseen.ts `stillMoving`). An idle
+ * page is read by the run that loopStopsAtRest judges, which plays it under reduced motion.
+ */
+async function reducedLive(page: GatePage, ctx: RuleContext, read: ReducedRead): Promise<LiveRun> {
+  const facts = await restFacts(page, ctx);
+  const { input } = ctx;
+  /** The lines of `heard` that no run without reduced motion logs too: those are consoleClean's. */
+  const ownNoise = async (heard: string[], known: string[]) => {
+    const noisy = noisyLines(heard).filter((m) => !page.console().includes(m) && !known.includes(m));
+    const live = noisy.length > 0 ? await liveConsole(page, ctx, facts) : [];
+    return noisy.filter((m) => !live.includes(m)).map((m) => `reducedMotion: ${m} (the live run under reduced motion)`);
+  };
+  const { units, seekOnly } = facts;
+  /** The lines for each value of `seek`, the `?seek` frames under reduced motion, that the live reads (`runs`, each in its own order) lack or hold no finite number for. One that the live page without reduced motion ends with no number for too is for the other live checks. */
+  const unread = async (runs: Record<string, number>[][], seek: Frame[]) => {
+    const live = runs.map((reads) => reads.map((values, i): Frame => ({ ms: i, values })));
+    const bad = valueNames(seek).flatMap((n) => {
+      if (seekOnly.has(n) || badFrame(seek, n) !== null || seek.filter((f) => valueIn(f.values, n) !== undefined).length * FRAME_MS < ANSWER_SEEN_MS) return [];
+      const is = live.map((frames) => badFrame(frames, n));
+      const wrong = is.find((x) => x !== null && x !== "never") as { is: string } | undefined;
+      return wrong ? [{ n, is: wrong.is }] : is.every((x) => x === "never") ? [{ n, is: "never reported" }] : [];
+    });
+    if (bad.length === 0) return [];
+    const normal = await liveValues(page, ctx, facts);
+    return bad.filter(({ n }) => Number.isFinite(valueIn(normal, n))).map(({ n, is }) => `reducedMotion: ${n} is ${is} on the live page under reduced motion, where ?seek holds a number for it`);
+  };
+  if (ctx.kind === "idle") {
+    return async () => {
+      const { console: heard, values } = await restRun(page, ctx, facts);
+      return [...(await ownNoise(heard, [])), ...(await unread([[values]], read.frames ?? []))];
+    };
+  }
+  const stop = input ? inputSpan(input).end : 0;
+  const end = stop + REDUCED_LIVE_MS;
+  // The page is read once more, on past the live run's end, when its frames do not say what it should do then: a scroll page's come from
+  // another input, and those of a page whose pointer moves on long after its motion ended stop at the repeated cause.
+  const reaches = (fs: Frame[] | null): fs is Frame[] => fs !== null && fs.length > 0 && fs[fs.length - 1]!.ms >= end - 2 * FRAME_MS;
+  const frames = reaches(read.frames) ? read.frames : (await readReduced(page, input ? { input: input.samples } : {}, [], (p) => p.rawFrames(0, end + REDUCED_AFTER_MS))).frames;
+  const seek = frames.filter((f) => f.ms <= end + 1e-6);
+  const floors = restFloors(facts.seek, units, new Set());
+  /** Whether `?seek` holds `n` still as soon as the input ends. One that still fades then may take longer on a page that draws slowly. */
+  const held = (n: string) => {
+    const v = series(frames.filter((f) => f.ms >= stop + REDUCED_ANSWER_FRAMES * FRAME_MS - 1e-6), n);
+    return !seekOnly.has(n) && v.length > 0 && v.every(Number.isFinite) && rangeOf(v) <= floors[n]!;
+  };
+  const away = (n: string, from: number) => (x: number | undefined) => x !== undefined && Math.abs(x - from) > unitFloor(units[n], rangeOf(series(seek, n)));
+  const answers = !input ? [] : valueNames(seek).filter((n) => {
+    if (seekOnly.has(n)) return false;
+    const v = series(seek, n);
+    return Number.isFinite(v[0]!) && v.filter(away(n, v[0]!)).length * FRAME_MS >= ANSWER_SEEN_MS;
+  });
+  // An error that one run in two shows is an error: a second run does not talk it away.
+  const heard = new Set<string>();
+  return async () => {
+    const live = await openPage(page.file, { ...page.options, seek: false, reducedMotion: true });
+    try {
+      const reads = [(await live.state()).values];
+      let played = false;
+      const watch = (async () => {
+        while (!played) {
+          reads.push((await live.state()).values);
+          await sleep(LIVE_READ_MS);
+        }
+      })();
+      // A page that throws as it is read is heard where this is awaited, not while the input still plays.
+      watch.catch(() => undefined);
+      try {
+        if (input) await driveInput(live, input);
+        await sleep(REDUCED_LIVE_MS);
+      } finally {
+        played = true;
+        await watch;
+      }
+      const after = `${REDUCED_LIVE_MS} ms after ${input ? "the input ends" : "it loads"}`;
+      const now = await stillMoving(live);
+      // The page's own frames show what comes and goes between two reads. A page that starts no loop here has none.
+      const own = (await live.liveLog(0)).frames.map((f) => f.values);
+      const out = await unread([reads, own], seek);
+      for (const n of answers) {
+        // One that the first read lacks may come up with its answer, so it starts from where `?seek` starts it.
+        const first = valueIn(reads[0]!, n) ?? series(seek, n)[0]!;
+        // One that holds no number at all is told of above.
+        if (Number.isFinite(first) && reads.some((v) => Number.isFinite(valueIn(v, n))) && !reads.some((v) => away(n, first)(v[n]))) out.push(`reducedMotion: ${n} answers the input under ?seek, but never on the live page under reduced motion; input still answers under reduced motion`);
+      }
+      for (const [n, by] of now.values) if (by > (floors[n] ?? Infinity) && held(n)) out.push(`reducedMotion: ${n} still moves ${after} on the live page under reduced motion, where ?seek holds it still`);
+      if (now.screen) out.push(`reducedMotion: ${STILL_ON_SCREEN} ${after} under reduced motion, ${MOVES_UNREPORTED}`);
+      for (const line of await ownNoise(live.console(), read.heard)) heard.add(line);
+      return [...heard, ...out];
+    } catch (e) {
+      return [...heard, `reducedMotion: the live page throws under reduced motion: ${thrownInPage(e)}`];
+    } finally {
+      await live.close();
+    }
+  };
+}
+
+/** Reduced motion: what its `?seek` frames show (reducedFrames), then the live page (reducedLive). */
+export const reducedMotion = liveRule("reducedMotion", async (page, ctx) => {
+  const read = await reducedFrames(page, ctx);
+  return Object.assign(await reducedLive(page, ctx, read), { found: read.lines });
+});
+
+/** How many frames a typical drawing of `v` is shown: the lower median, with the first and last left out since the read cuts them. Null when there is none between. */
+export function heldFrames(v: number[]): number | null {
+  const holds = poses(v, stillTol(v)).slice(1, -1).map((p) => p.frames);
+  return holds.length === 0 ? null : holds.sort((a, b) => a - b)[Math.floor((holds.length - 1) / 2)]!;
+}
+
+/**
+ * Stepped values (a bar's trace.json `stepped`, or the page's own `__state().stepped`): each must be a value the page
+ * reports, it must change over the frames the rules read, and it must move an object. One that only the page names must
+ * hold its drawings too: a value that changes every frame is smooth motion, whatever the page calls it.
  */
 export const stepped: KindRule = {
   name: "stepped",
@@ -1590,6 +1483,9 @@ export const stepped: KindRule = {
       if (!reported.has(name)) return [`stepped: ${name} is not a value the page reports`];
       const out = rangeOf(series(frames, name)) > 0 ? [] : [`stepped: ${name} never changes`];
       if (!owner.has(name)) out.push(`stepped: ${name} moves no object; a stepped value names its object in __state().objects`);
+      // A bar's recording shows its drawings. A page's own word is checked: a value that changes every frame holds none.
+      const held = heldFrames(series(frames, name));
+      if (ctx.declared?.includes(name) && held !== null && held < 2) out.push(`stepped: ${name} changes in every frame, so it holds no drawings; name only a value that holds each one for 2 frames or more`);
       return out;
     });
   },
@@ -1636,7 +1532,7 @@ export const tweens: KindRule = {
     const frames = await page.frames(0, spanOf(ctx));
     const reported = new Set(valueNames(frames));
     const { units } = await page.state();
-    const causes = ctx.causes ?? causesOf(ctx.input);
+    const causes = causesIn(ctx);
     const hint = "a tween comes back to where it started and holds there";
     return names.flatMap((name) => {
       if (!reported.has(name)) return [`tweens: ${name} is not a value the page reports`];
@@ -1683,106 +1579,48 @@ export const objects: KindRule = {
 };
 
 /**
- * Extents (a bar's trace.json `extents`): a value that is an edge of many moving parts, such as the box around 24 cards
- * on one canvas. It turns when another part becomes the extreme one, not because a body passes its rest, so a checked
- * extent has no pulse attack bound in the envelope and is left out of `overshoot`; pops, fades, values and every kind
- * rule still read it. The name is guarded (extents.ts `checkExtents`): in every frame the value is that edge of the union
- * of its drawn parts' boxes, within the px floor; the parts are a group; the edge passes from one part to another at least
- * once; and no part turns round and comes to rest while it holds the edge. So a single body cannot be named, with a part beside it or
- * without. A page that declares none passes. The `drawn` rule checks each part's box against the screen.
+ * Measured (a bar's trace.json `measured`): a value the page reads off its drawing, such as the box around a group of cards or
+ * the centre of a cloud of grains. It turns and jumps when a part comes, goes or takes over an edge, with no body moving, so
+ * no motion rule reads it. The original's own numbers judge it instead: each name must be recorded in a channel of
+ * trace.json, which Gate A compares frame by frame. The page must keep at least one value that is not measured, and
+ * a note names the ones that are, so a reader knows what the rules did not see.
  */
-export const extents: KindRule = {
-  name: "extents",
+export const measured: KindRule = {
+  name: "measured",
   async check(page, ctx) {
-    const declared = ctx.extents ?? {};
-    if (Object.keys(declared).length === 0) return [];
-    return extentLines(page, ctx, declared);
+    const names = ctx.measured ?? [];
+    if (names.length === 0) return [];
+    const frames = await page.everyFrame(0, spanOf(ctx));
+    const reported = valueNames(frames);
+    ctx.notes?.push(`note: measured: ${names.join(", ")} ${names.length === 1 ? "is" : "are"} read off the drawing, so only the recording in trace.json judges ${names.length === 1 ? "it" : "them"}`);
+    return [
+      ...names.filter((n) => !reported.includes(n)).map((n) => `measured: ${n} is not a value the page reports`),
+      ...names.filter((n) => reported.includes(n) && !(ctx.recorded ?? []).includes(n)).map((n) => `measured: ${n} is in no channel of trace.json, so nothing judges it`),
+      ...(reported.length > 0 && !reported.some((n) => !names.includes(n) && rangeOf(series(frames, n)) > 0) ? ["measured: no value moves but the measured ones; the rules need a value that moves something"] : []),
+    ];
   },
 };
 
-/** The `extents:` lines for `declared` on the frames the rules read (the same read as `objects`). */
-async function extentLines(page: GatePage, ctx: RuleContext, declared: Extents): Promise<string[]> {
-  const frames = await page.rawFrames(0, spanOf(ctx));
-  const s = await page.state();
-  const { width, height } = await page.viewport();
-  return checkExtents(frames, declared, s.objects, s.units, width, height);
-}
-
-/** The steps of a checked extent where who is in its union changes, by the frame's time in whole microseconds: how far the edge moved over the parts drawn in both frames. */
-type MembershipSteps = Map<number, number>;
-
-/** checkedExtents' results, by page: one read of the guard serves the envelope and overshoot rules. */
-const checkedByPage = new WeakMap<GatePage, Promise<Map<string, MembershipSteps>>>();
-
 /**
- * The declared extents whose guard passes, by value name: the values the envelope's pulse attack and `overshoot` leave
- * out. Each maps to its membership steps: the frame steps where a part comes back or goes gone, with how far the edge
- * moved in that step over the parts drawn in both frames (membershipSteps). The envelope reads the extent as its parts
- * moved it (`byMotion`).
- */
-export function checkedExtents(page: GatePage, ctx: RuleContext): Promise<Map<string, MembershipSteps>> {
-  const declared = ctx.extents ?? {};
-  if (Object.keys(declared).length === 0) return Promise.resolve(new Map());
-  let known = checkedByPage.get(page);
-  if (!known) {
-    known = (async () => {
-      // The envelope reads SETTLE_MS past the span, and so does the membership.
-      const frames = await page.rawFrames(0, spanOf(ctx) + SETTLE_MS);
-      const { width, height } = await page.viewport();
-      const out = new Map<string, MembershipSteps>();
-      for (const [name, e] of Object.entries(declared)) {
-        if ((await extentLines(page, ctx, { [name]: e })).length > 0) continue;
-        out.set(name, new Map([...membershipSteps(frames, e, width, height)].map(([ms, change]) => [Math.round(ms * 1000), change])));
-      }
-      return out;
-    })();
-    checkedByPage.set(page, known);
-  }
-  return known;
-}
-
-/**
- * `frames` with each checked extent's value read as its parts moved it: in a step where a part comes back or goes gone
- * the edge's own jump (who is in the union changed) is replaced by how far the edge moved over the parts drawn in both
- * frames, and every other step is the edge's own. So the envelope's pop test and its whole change see the motion alone: a
- * card that jumps in the step in which another comes back is a pop, and the arrival of the first cards, which swings the
- * edge across the viewport, no longer makes it small. A frame without a number is left as it is.
- */
-function byMotion(frames: Frame[], steps: Map<string, MembershipSteps>): Frame[] {
-  if (steps.size === 0) return frames;
-  const acc = new Map<string, number>();
-  return frames.map((f, i) => {
-    let values = f.values;
-    for (const [name, at] of steps) {
-      const x = f.values[name];
-      const before = i > 0 ? frames[i - 1]!.values[name] : undefined;
-      if (x === undefined || !Number.isFinite(x)) {
-        acc.delete(name);
-        continue;
-      }
-      const last = acc.get(name);
-      const moved = before === undefined || !Number.isFinite(before) ? undefined : (at.get(Math.round(frames[i - 1]!.ms * 1000)) ?? x - before);
-      const next = last === undefined || moved === undefined ? x : last + moved;
-      acc.set(name, next);
-      if (values === f.values) values = { ...f.values };
-      values[name] = next;
-    }
-    return values === f.values ? f : { ...f, values };
-  });
-}
-
-/**
- * Drawn: the boxes in a page's object record hold what changes on screen, judged on screenshot pairs (drawn.ts). A
- * page that reports no objects passes. Its notes go to the run's notes.
+ * Drawn: the boxes in a page's object record hold what changes on screen, judged on screenshot pairs (drawn.ts), and the
+ * screen moves only when a value the page reports does (unseen.ts). On a page that reports no objects, a note says what
+ * nothing checks. Its notes go to the run's notes.
  */
 export const drawn: KindRule = {
   name: "drawn",
   async check(page, ctx) {
     const read = await drawnRead(page, { ...ctx, spanMs: spanOf(ctx) });
     ctx.notes?.push(...read.notes);
-    return read.lines;
+    const objects = Object.entries((await page.state()).objects);
+    const unmoved = objects.filter(([, o]) => Array.isArray(o?.moves) && o.moves.length === 0).map(([n]) => n);
+    if (objects.length === 0) ctx.notes?.push("note: drawn: the page reports no objects, so a part that moves only while a reported value does is not checked");
+    if (unmoved.length > 0) ctx.notes?.push(`note: drawn: no value moves ${unmoved.length > 3 ? `${unmoved.length} objects (${unmoved.slice(0, 3).join(", ")}, ...)` : unmoved.join(", ")}, so no motion rule judges ${unmoved.length === 1 ? "it" : "them"}`);
+    return [...read.lines, ...(await unseen(page, { ...ctx, spanMs: spanOf(ctx) }))];
   },
 };
+
+/** The units a page may give a value. */
+const UNITS = [...Object.keys(TOLERANCE_FLOORS), "index"];
 
 /**
  * Values: each value the page reports is a finite number in every frame, from the first frame that holds it on. A
@@ -1793,16 +1631,20 @@ export const values: KindRule = {
   name: "values",
   async check(page, ctx) {
     // An idle page is read as long as its loops are looked for, as under reduced motion: a bad frame may come late.
-    const frames = await page.rawFrames(0, ctx.kind === "idle" ? Math.max(spanOf(ctx), PERIODIC_SCAN_MS) : spanOf(ctx));
+    const frames = await page.everyFrame(0, ctx.kind === "idle" ? Math.max(spanOf(ctx), PERIODIC_SCAN_MS) : spanOf(ctx));
     const out: string[] = [];
     for (const name of valueNames(frames)) {
-      const first = frames.findIndex((f) => Object.hasOwn(f.values, name));
-      const at = (f: Frame) => (Object.hasOwn(f.values, name) ? f.values[name] : undefined);
-      const bad = frames.findIndex((f, i) => i >= first && !Number.isFinite(at(f)));
-      if (bad < 0) continue;
-      const x = at(frames[bad]!);
-      out.push(`values: ${name} is ${x === undefined ? "missing" : String(x)} at ${round(frames[bad]!.ms)} ms; a value the page reports is a finite number in every frame once it appears`);
+      const bad = badFrame(frames, name);
+      if (bad && bad !== "never") out.push(`values: ${name} is ${bad.is} at ${round(bad.ms)} ms; a value the page reports is a finite number in every frame once it appears`);
     }
+    // One that is never a number is in no frame, so no other rule would miss it.
+    const { notNumbers, units } = await page.state();
+    const numbers = new Set(valueNames(frames));
+    for (const [name, unit] of Object.entries(units)) {
+      if (!numbers.has(name) && !notNumbers.includes(name)) ctx.notes?.push(`note: values: units names ${name}, which the page never reports`);
+      else if (!UNITS.includes(unit)) ctx.notes?.push(`note: values: units gives ${name} the unit ${unit}, which the gate does not know (it knows ${UNITS.join(", ")})`);
+    }
+    for (const name of notNumbers) if (!numbers.has(name)) out.push(`values: ${name} is not a number; a value the page reports is a finite number in every frame once it appears`);
     return out;
   },
 };
@@ -1810,22 +1652,22 @@ export const values: KindRule = {
 /**
  * Sudden jumps: no value moves in one frame step what it should spread over the step (self-checks.ts suddenJumps). The
  * gate seeks each step that moves a share of the value's range, or far more than the steps beside it, at sub-steps, and
- * judges whether the change lands in one of them. A value that is not a finite number in every frame is for `values`,
+ * judges whether the change lands in one of them. A value that is not a finite number in a frame that holds it is for `values`,
  * and a stepped value is read on its drawings by `stepped`, so both are left out. A page that moves a value in whole
- * frames only cannot be read between frames: the run of steps is skipped with a note.
+ * frames only cannot be read between frames: its steps are judged against the steps beside them.
  */
-export const suddenJumpsRule: KindRule = {
+const suddenJumpsRule: KindRule = {
   name: "suddenJumps",
   async check(page, ctx) {
     const span = spanOf(ctx);
     const frames = await page.frames(0, span);
     const drawings = new Set(ctx.stepped ?? []);
-    const names = valueNames(frames).filter((n) => !drawings.has(n) && series(frames, n).every(Number.isFinite));
-    return suddenJumps(page, names, ctx.cuts, span, ctx.input, [], ctx.kind === "scroll", ctx.notes, frames, await checkedExtents(page, ctx));
+    const names = valueNames(frames).filter((n) => !drawings.has(n) && frames.every((f) => !Object.hasOwn(f.values, n) || Number.isFinite(f.values[n])));
+    return suddenJumps(page, names, ctx.cuts, span, ctx.input, [], ctx.kind === "scroll", ctx.notes, frames);
   },
 };
 
-export const ALL_RULES: KindRule[] = [envelope, overshoot, loopStopsAtRest, consoleClean, reducedMotion, stepped, tweens, objects, extents, drawn, values, suddenJumpsRule];
+export const ALL_RULES: KindRule[] = [envelope, overshoot, loopStopsAtRest, consoleClean, reducedMotion, stepped, tweens, objects, measured, drawn, values, suddenJumpsRule];
 
 // ---- the gate -------------------------------------------------------------------------------
 
@@ -1841,7 +1683,7 @@ const metaContent = (html: string, name: string): string | null => {
 const readJson = (file: string): unknown => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined);
 
 /** The page's kind from its marker, and whether it is a copied bar; or the failure line. */
-export function pageKind(html: string, file: string): { kind: string; bar: boolean } | { failure: string } {
+function pageKind(html: string, file: string): { kind: string; bar: boolean } | { failure: string } {
   const slug = metaContent(html, "motion-kit-bar");
   if (slug !== null) {
     const barFile = path.join(path.dirname(file), "bar.json");
@@ -1873,15 +1715,42 @@ function localScripts(html: string, dir: string): PageScript[] {
   return out;
 }
 
-type Trace = { input?: { kind?: unknown; samples?: unknown }; cuts?: unknown; samples?: unknown; stepped?: unknown; tweens?: unknown; extents?: unknown };
+type Trace = { input?: { kind?: unknown; samples?: unknown }; cuts?: unknown; samples?: unknown; stepped?: unknown; tweens?: unknown; measured?: unknown; channels?: unknown };
+
+const namesIn = (list: unknown): string[] => (Array.isArray(list) ? list.filter((n): n is string => typeof n === "string") : []);
+
+/** The times where a trace marks a cut, or none. */
+const cutsOf = (trace: Trace | undefined): number[] => (Array.isArray(trace?.cuts) ? trace.cuts.filter((c): c is number => typeof c === "number") : []);
 
 /** The values a trace marks as stepped (held in drawings on purpose), or none. */
 export const steppedOf = (trace: { stepped?: unknown } | undefined): string[] =>
-  Array.isArray(trace?.stepped) ? trace.stepped.filter((n): n is string => typeof n === "string") : [];
+  namesIn(trace?.stepped);
 
 /** The values a trace marks as a control's keyframe tween (the sim gate's energyFalls leaves them out), or none. */
-export const tweensOf = (trace: { tweens?: unknown } | undefined): string[] =>
-  Array.isArray(trace?.tweens) ? trace.tweens.filter((n): n is string => typeof n === "string") : [];
+const tweensOf = (trace: { tweens?: unknown } | undefined): string[] =>
+  namesIn(trace?.tweens);
+
+type Declared = { names: string[]; problems: string[] };
+
+/** The list a page's own `__state().stepped` declares, read as the page opens: the names, or what is wrong with it. A page with no hooks declares none. */
+async function declaredSteps(page: GatePage): Promise<Declared> {
+  try {
+    const list = (await page.state()).stepped;
+    if (list === undefined) return { names: [], problems: [] };
+    if (!Array.isArray(list) || !list.every((n) => typeof n === "string" && n !== "")) return { names: [], problems: ["stepped: __state().stepped must be a list of value names"] };
+    return { names: [...new Set(list as string[])], problems: [] };
+  } catch {
+    return { names: [], problems: [] };
+  }
+}
+
+/** The values a trace marks as read off the drawing, or none. */
+const measuredOf = (trace: { measured?: unknown } | undefined): string[] =>
+  namesIn(trace?.measured);
+
+/** The page values a trace's channels record. */
+const recordedValues = (trace: Trace | undefined): string[] =>
+  Array.isArray(trace?.channels) ? trace.channels.map((c: unknown) => (c as { read?: unknown } | null)?.read).filter((n): n is string => typeof n === "string") : [];
 
 /** The times of a trace's rows, `[ms, ...values]`. */
 const rowTimes = (trace: Trace | undefined): number[] =>
@@ -1909,242 +1778,190 @@ function recordedInput(kind: KindName, trace: Trace | undefined): InputSamples |
   return null;
 }
 
-/** When the first of `causes` starts. */
-const firstCauseMs = (causes: Cause[]) => Math.min(...causes.map((c) => c.startMs));
-
 /** When the last cause in `input` stops, or 0 with none. */
 const lastStop = (input: InputSamples | null) => Math.max(0, ...causesOf(input).map((c) => c.stopMs));
 
 /**
- * How far the gate reads a choreo or sim page to sort its loops from its sequences: LOOP_SCAN_MS, or SEQUENCE_SCAN_MS
- * past the last cause's stop, the later. causedSpan finds where the sequence ends and rolesOf sorts the loops, both over
- * this one read, so they agree on what loops.
+ * Where the sequence `input` (null: the page's load) starts ends on `page` (open with that input): the last move of a value
+ * that is no loop, looked for up to SEQUENCE_SCAN_MS past the last cause's stop, and whether a value still moves at the end of
+ * that read (`cut`).
  */
-export const loopScanEnd = (causes: Cause[]) => Math.max(LOOP_SCAN_MS, Math.max(0, ...causes.map((c) => c.stopMs)) + SEQUENCE_SCAN_MS);
-
-/**
- * Where the sequence `input` starts ends on `page` (open with that input): the last move of a value that is no loop, looked
- * for up to SEQUENCE_SCAN_MS past the last cause's stop, and whether a value still moves at the end of that read (`cut`). A
- * choreo or sim page's loops are sorted with its first cause (loopSet's `causeMs`), as rolesOf does.
- */
-async function sequenceEnd(page: GatePage, input: InputSamples, cuts: number[], causeMs?: number): Promise<{ endMs: number; cut: boolean }> {
-  const scan = loopScanEnd(causesOf(input));
-  const frames = await page.frames(0, scan);
-  const end = lastMoveMs(frames, await loopSet(page, frames, cuts, causeMs)) ?? 0;
+async function sequenceEnd(page: GatePage, kind: KindName, input: InputSamples | null, cuts: number[]): Promise<{ endMs: number; cut: boolean }> {
+  const read = motionRead(kind, input, cuts);
+  const scan = motionScanMs(read);
+  const end = lastMoveMs(await page.everyFrame(0, scan), loopsIn(await motionOf(page, read))) ?? 0;
   return { endMs: end, cut: end > scan - REST_FRAMES * FRAME_MS + 1e-6 };
 }
 
 /**
- * How far the rules read on a choreo or sim page playing `input` (open on `page`): CAUSE_SETTLE_MS past the last
- * cause's stop, or SETTLE_MS past the end of the sequence it starts, the later (sequenceEnd).
+ * How far the rules read a page playing `input` (open on `page`; null: it starts on load): `floorMs`, or SETTLE_MS past the
+ * end of the sequence that starts then, the later. A page's toast that holds 4 s, its beat, its second element all happen
+ * before that end: the end is where the page stops (sequenceEnd), not a fixed time.
  */
-async function causedSpan(page: GatePage, input: InputSamples, cuts: number[]): Promise<{ spanMs: number; cut: boolean }> {
-  const { endMs, cut } = await sequenceEnd(page, input, cuts, firstCauseMs(causesOf(input)));
-  return { spanMs: Math.max(lastStop(input) + CAUSE_SETTLE_MS, endMs + SETTLE_MS), cut };
+async function playedSpan(page: GatePage, kind: KindName, input: InputSamples | null, floorMs: number, cuts: number[]): Promise<{ spanMs: number; cut: boolean }> {
+  const { endMs, cut } = await sequenceEnd(page, kind, input, cuts);
+  return { spanMs: Math.max(floorMs, endMs + SETTLE_MS), cut };
 }
 
 /** A choreo or sim page still moving SEQUENCE_SCAN_MS past the last cause's stop: the rules do not read its end. */
-export const sequenceCutLine = (input: InputSamples | null) =>
+const sequenceCutLine = (input: InputSamples | null) =>
   `span: a value still moves ${SEQUENCE_SCAN_MS} ms after the last cause stops at ${round(lastStop(input))} ms; the rules read a sequence for ${SEQUENCE_SCAN_MS / 1000} s at most`;
 
 /**
- * A choreo or sim page's input and span. A bar plays its recorded input. Any other page gets the synthetic tap after
- * its load motion; when no value answers the tap within TAP_PROBE_MS, the page starts by itself, and the gate judges
- * its load motion with no input. The rules read to the end of the sequence the input starts (causedSpan).
+ * The input the gate plays, how far the rules' seek frames reach, whether a sequence runs past what they read, and the page
+ * itself, open with that input: the rules read the page the plan was made on, so the frames and the motion reading are shared.
  */
-async function causedInputAndSpan(file: string, kind: KindName, trace: Trace | undefined): Promise<InputAndSpan> {
+type Plan = { input: InputSamples | null; spanMs: number; cut?: boolean; page: GatePage };
+/** The plan, and every stepped value: the ones the trace marks, and the page's own list (`declared`). */
+type PlannedPage = Plan & { stepped: string[]; declared: Declared };
+
+/**
+ * Plans the read of `file`, a page of `kind`. A page that cannot open fails the gate's start: the CLI exits 2. A page with no
+ * clock hook opens but cannot be scanned: it gets the shortest plan, and the noHook check reports it.
+ */
+async function planOf(file: string, kind: KindName, trace: Trace | undefined): Promise<PlannedPage> {
+  const measured = measuredOf(trace);
+  const cuts = cutsOf(trace);
+  const caused = CAUSED_KINDS.includes(kind);
   const recorded = recordedInput(kind, trace);
-  const cuts = Array.isArray(trace?.cuts) ? trace.cuts.filter((c): c is number => typeof c === "number") : [];
-  const stepped = steppedOf(trace);
-  if (recorded) {
-    const page = await openPage(file, { input: recorded.samples, stepped });
+  const marked = [...new Set(steppedOf(trace))];
+  let stepped = marked;
+  // On a live or scroll page the input drives the motion: inside the input window, stepped values read as drawings.
+  const open = (input: InputSamples | null) => openPage(file, { ...(input ? { input: input.samples } : {}), stepped, measured, steppedInputRaw: kind === "live" || kind === "scroll" });
+  // The first page opened also says which values the page itself holds in drawings. It is opened again only when that adds one.
+  let first = await open(recorded);
+  const declared = await declaredSteps(first);
+  stepped = [...new Set([...marked, ...declared.names])];
+  if (stepped.length > marked.length) {
+    await first.close();
+    first = await open(recorded);
+  }
+  const plan = async (input: InputSamples | null, floorMs: number, page: GatePage): Promise<Plan> => ({ input, page, ...(await playedSpan(page, kind, input, floorMs, cuts)) });
+  /** The plan on the page first opened, or its shortest one when that page has no clock hook to scan. */
+  const planFirst = (input: InputSamples | null, floorMs: number) => plan(input, floorMs, first).catch((): Plan => ({ input, spanMs: floorMs, page: first }));
+  const rows = rowTimes(trace);
+  const planned = async (): Promise<Plan> => {
+    if (recorded) return planFirst(recorded, Math.max(recordedSpan(recorded, rows), caused ? lastStop(recorded) + CAUSE_SETTLE_MS : 0));
+    // A bar whose original had no input starts on load, as its trace does: no tap.
+    if (caused && trace?.input?.kind === "none") return planFirst(null, Math.max(SPAN_MS, CAUSE_SETTLE_MS, ...rows.map((t) => t + SETTLE_MS)));
+    if (syntheticInput(kind) === null) return { input: null, page: first, spanMs: await idleSpan(first, trace, cuts).catch(() => SPAN_MS) };
+
+    // The synthetic input waits for the page's load motion to end (inputStartAfter), read on the page with no input.
+    const load = await first.everyFrame(0, LOAD_SCAN_MS).catch(() => null);
+    const start = load ? inputStartAfter(load) : INPUT_START_MS;
+    const input = syntheticInput(kind, start)!;
+    const floorMs = SPAN_MS + (start - INPUT_START_MS);
+    const page = await open(input);
     try {
-      const { spanMs, cut } = await causedSpan(page, recorded, cuts);
-      return { input: recorded, spanMs: Math.max(recordedSpan(recorded, rowTimes(trace)), spanMs), cut };
-    } finally {
-      await page.close();
+      if (caused && !(await answers(first, page, input))) {
+        // No value answers the tap: the page with no input, already read, is the one the rules judge.
+        await page.close();
+        return planFirst(null, Math.max(SPAN_MS, start + CAUSE_SETTLE_MS));
+      }
+      return await plan(input, Math.max(floorMs, caused ? lastStop(input) + CAUSE_SETTLE_MS : 0), page);
+    } catch {
+      return { input, spanMs: floorMs, page };
     }
-  }
-  // A bar whose original had no input starts on load, as its trace does: no tap.
-  if (trace?.input?.kind === "none") return { input: null, spanMs: Math.max(SPAN_MS, CAUSE_SETTLE_MS, ...rowTimes(trace).map((t) => t + SETTLE_MS)) };
-  let quiet: GatePage | undefined;
-  let tapped: GatePage | undefined;
-  let start = INPUT_START_MS;
-  let answers = true;
-  let span = { spanMs: 0, cut: false };
+  };
+  let chosen: GatePage | undefined;
   try {
-    quiet = await openPage(file, { stepped });
-    start = inputStartAfter(await quiet.frames(0, LOAD_SCAN_MS));
-    const tap = syntheticInput(kind, start)!;
-    tapped = await openPage(file, { input: tap.samples, stepped });
-    const [a, b] = [await quiet.frames(start, start + TAP_PROBE_MS), await tapped.frames(start, start + TAP_PROBE_MS)];
-    const names = valueNames([...a, ...b]);
-    answers = names.some((n) => {
-      const eps = stillEps(Math.max(rangeOf(series(a, n)), rangeOf(series(b, n))));
-      return a.some((f, i) => Math.abs((f.values[n] ?? Number.NaN) - (b[i]?.values[n] ?? Number.NaN)) > eps);
-    });
-    if (answers) span = await causedSpan(tapped, tap, cuts);
-  } catch (e) {
-    // As inputAndSpan: a page that cannot open fails the gate's start; one with no clock hook fails noHook.
-    if (!quiet) throw e;
+    const got = await planned();
+    chosen = got.page;
+    return { ...got, stepped, declared };
   } finally {
-    await quiet?.close();
-    await tapped?.close();
+    if (chosen !== first) await first.close();
   }
-  if (!answers) return { input: null, spanMs: Math.max(SPAN_MS, start + CAUSE_SETTLE_MS) };
-  const input = syntheticInput(kind, start)!;
-  return { input, spanMs: Math.max(SPAN_MS + (start - INPUT_START_MS), lastStop(input) + CAUSE_SETTLE_MS, span.spanMs), cut: span.cut };
 }
 
 /**
- * The input the gate plays and how far the rules' seek frames reach. A live bar plays its recorded drag, over its
- * recordedSpan. Every other page with input plays the synthetic input, which waits for the page's load motion to end
- * (inputStartAfter).
+ * Whether a value on `tapped` (open with the tap `input`) answers it: over the scan sequenceEnd reads too, however late it
+ * comes, some frame differs from `quiet`, the page with no input. When none does, the page starts by itself, and the gate
+ * judges its load motion.
  */
-/** The input the gate plays, how far the rules read, and whether a choreo or sim sequence runs past what they read. */
-type InputAndSpan = { input: InputSamples | null; spanMs: number; cut?: boolean };
-
-async function inputAndSpan(file: string, kind: KindName, trace: Trace | undefined): Promise<InputAndSpan> {
-  if (CAUSED_KINDS.includes(kind)) return causedInputAndSpan(file, kind, trace);
-  const recorded = recordedInput(kind, trace);
-  if (recorded) return { input: recorded, ...(await liveSpan(file, recorded, recordedSpan(recorded, rowTimes(trace)), trace)) };
-  if (syntheticInput(kind) === null) return { input: null, spanMs: await idleSpan(file, trace) };
-  let probe: GatePage | undefined;
-  let start = INPUT_START_MS;
-  try {
-    probe = await openPage(file, { stepped: steppedOf(trace) });
-    start = inputStartAfter(await probe.frames(0, LOAD_SCAN_MS));
-  } catch (e) {
-    // A page that cannot open is the gate failing to start: the CLI exits 2. A page with no clock hook opens but
-    // cannot be scanned; the noHook check reports that.
-    if (!probe) throw e;
-  } finally {
-    await probe?.close();
-  }
-  const input = syntheticInput(kind, start);
-  return { input, ...(await liveSpan(file, input!, SPAN_MS + (start - INPUT_START_MS), trace)) };
+async function answers(quiet: GatePage, tapped: GatePage, input: InputSamples): Promise<boolean> {
+  const scan = loopScanEnd(causesOf(input));
+  const [a, b] = [await quiet.everyFrame(0, scan), await tapped.everyFrame(0, scan)];
+  return valueNames([...a, ...b]).some((n) => {
+    const eps = stillEps(Math.max(rangeOf(series(a, n)), rangeOf(series(b, n))));
+    return a.some((f, i) => Math.abs((f.values[n] ?? Number.NaN) - (b[i]?.values[n] ?? Number.NaN)) > eps);
+  });
 }
 
 /**
- * How far the rules read a live or scroll page playing `input`: `floorMs` (SPAN_MS past the input's start, or a recorded
- * input's span), or SETTLE_MS past the end of the sequence the input starts, the later. A page's toast that holds 4 s, its
- * beat, its second element all happen before that end: the end is where the page stops (sequenceEnd), not a fixed time.
- */
-async function liveSpan(file: string, input: InputSamples, floorMs: number, trace: Trace | undefined): Promise<{ spanMs: number; cut?: boolean }> {
-  const cuts = Array.isArray(trace?.cuts) ? trace.cuts.filter((c): c is number => typeof c === "number") : [];
-  let page: GatePage | undefined;
-  try {
-    page = await openPage(file, { input: input.samples, stepped: steppedOf(trace), steppedInputRaw: true });
-    const { endMs, cut } = await sequenceEnd(page, input, cuts, firstCauseMs(causesOf(input)));
-    return { spanMs: Math.max(floorMs, endMs + SETTLE_MS), cut };
-  } catch (e) {
-    // As above: a page that cannot open fails the gate's start; one with no clock hook fails noHook.
-    if (!page) throw e;
-    return { spanMs: floorMs };
-  } finally {
-    await page?.close();
-  }
-}
-
-/**
- * How far the rules read an idle page: SPAN_MS, through the lead-in and IDLE_PERIODS_READ periods of its longest designed
- * loop (periodic.ts), or SETTLE_MS past the last move of a value that is no designed loop, the latest, and at most
- * PERIODIC_SCAN_MS, the frames the loops are found in, or a copied bar's last trace row. So a pop, a spring or a settle late in a long loop, or a
+ * How far the rules read an idle page: SPAN_MS, through the lead-in and IDLE_PERIODS_READ periods of its longest loop
+ * (motion.ts), or SETTLE_MS past the last move of a value that is no loop, the latest, and at most PERIODIC_SCAN_MS, the
+ * frames the loops are found in, or a copied bar's last trace row. So a pop, a spring or a settle late in a long loop, or a
  * one-time move after 3 s, is read, and a loop that comes back to its start comes back inside the read.
  */
-async function idleSpan(file: string, trace: Trace | undefined): Promise<number> {
-  let probe: GatePage | undefined;
-  try {
-    probe = await openPage(file, { stepped: steppedOf(trace) });
-    const { units } = await probe.state();
-    const memo = periodicMemoOf(probe);
-    const frames = await memo.frames;
-    let span = SPAN_MS;
-    const loops = new Set<string>();
-    for (const n of valueNames(frames)) {
-      const loop = await periodicFor(probe, n, units[n]);
-      if (!loop) continue;
-      loops.add(n);
-      span = Math.max(span, loop.leadMs + IDLE_PERIODS_READ * loop.periodMs);
-    }
-    const last = lastMoveMs(frames, loops);
-    if (last !== null) span = Math.max(span, last + SETTLE_MS);
-    probedLoops.set(file, memo);
-    // A copied bar that lists cuts lists them only as far as its trace runs: the rules read it no further.
-    const rows = Array.isArray(trace?.cuts) && trace.cuts.length > 0 ? rowTimes(trace) : [];
-    return Math.min(span, PERIODIC_SCAN_MS, rows.length > 0 ? Math.max(SPAN_MS, ...rows) : Number.POSITIVE_INFINITY);
-  } catch (e) {
-    // As inputAndSpan: a page that cannot open fails the gate's start; one with no clock hook fails noHook.
-    if (!probe) throw e;
-    return SPAN_MS;
-  } finally {
-    await probe?.close();
-  }
+async function idleSpan(page: GatePage, trace: Trace | undefined, cuts: number[]): Promise<number> {
+  const motion = await motionOf(page, motionRead("idle", null, cuts));
+  let span = SPAN_MS;
+  // A value at one steady speed has no period to stop at, so it is read to the end of the scan.
+  for (const { loop } of motion.values()) if (loop) span = Math.max(span, loop.periodMs === null ? PERIODIC_SCAN_MS : loop.leadMs + IDLE_PERIODS_READ * loop.periodMs);
+  const last = lastMoveMs(await page.everyFrame(0, PERIODIC_SCAN_MS), loopsIn(motion));
+  if (last !== null) span = Math.max(span, last + SETTLE_MS);
+  // A copied bar that lists cuts lists them only as far as its trace runs: the rules read it no further.
+  const rows = cuts.length > 0 ? rowTimes(trace) : [];
+  return Math.min(span, PERIODIC_SCAN_MS, rows.length > 0 ? Math.max(SPAN_MS, ...rows) : Number.POSITIVE_INFINITY);
 }
 
 /**
- * The input the kind gate would play on `file` and how far its seek frames reach. A page with no marker, an unknown
- * kind or a kind with no gate plays no input over SPAN_MS. The frame sheet draws the page with this, so it shows what
- * the gate judges.
+ * The input the kind gate would play on `file` and how far its seek frames reach. A page with no marker or an unknown
+ * kind plays no input over SPAN_MS. The frame sheet draws the page with this, so it shows what the gate judges.
  */
 export async function pageInput(file: string): Promise<{ input: InputSamples | null; spanMs: number }> {
   const picked = pageKind(readFileSync(file, "utf8"), file);
-  if ("failure" in picked || !KIND_RULES[picked.kind as KindName]) return { input: null, spanMs: SPAN_MS };
-  return inputAndSpan(file, picked.kind as KindName, traceOf(path.dirname(file), picked.bar));
+  if ("failure" in picked || !isKind(picked.kind)) return { input: null, spanMs: SPAN_MS };
+  const trace = traceOf(path.dirname(file), picked.bar);
+  const { page, input, spanMs } = await planOf(file, picked.kind, trace);
+  await page.close();
+  return { input, spanMs };
 }
+
+/** The rules that say whether the page's values can be read at all. kindGate runs them whatever `only` names. */
+const OPENING_RULES = ["values"];
 
 /**
  * Runs Gate B on one page: reads its marker, runs the static audit, then the gate checks on
  * nothing (a missing clock hook, zero frames, an input past the span) and every rule of the page's
- * kind. A page with no marker, an unknown kind, or a kind with no rules in this version fails; it
- * never passes. The audit skips its literal check only for a copy of one of the kit's own bars
- * (literalExemption): the bar's slug, with a MOTION block the same as the kit's, byte for byte.
+ * kind. A page with no marker or an unknown kind fails; it never passes. The audit skips its literal check only for a
+ * copy of one of the kit's own bars (literalExemption): the bar's slug, with a MOTION block the same as the kit's, byte
+ * for byte.
+ *
+ * `only` names the rules to run, for a test that reads one rule's lines. The page is planned and opened as ever, and the
+ * audit and the checks that it can be read at all still run (OPENING_RULES). Such a run is `partial` at best: it never passes.
  */
-export async function kindGate(file: string): Promise<KindVerdict> {
+export async function kindGate(file: string, { only }: { only?: string[] } = {}): Promise<KindVerdict> {
   const html = readFileSync(file, "utf8");
   const dir = path.dirname(file);
   const root = kitRoot();
   const exemption = literalExemption(html, (slug) => readTextFile(path.join(root, "bars", slug, "index.html")));
   const audited = audit(html, localScripts(html, dir), { literals: !exemption.exempt });
   const notes = exemption.note ? [exemption.note] : [];
-  const fail = (line: string, kind: KindName | null = null): KindVerdict => ({ status: "failed", failures: [line, ...audited.failures], kind, distances: audited.distances, notes });
+  const fail = (line: string): KindVerdict => ({ status: "failed", failures: [line, ...audited.failures], kind: null, distances: audited.distances, notes });
   const picked = pageKind(html, file);
   if ("failure" in picked) return fail(picked.failure);
-  const known = (KINDS as readonly string[]).includes(picked.kind);
-  const load = known ? KIND_RULES[picked.kind as KindName] : undefined;
-  if (!load) {
-    if (!known && !GATELESS_KINDS.includes(picked.kind)) return fail(`kind: ${picked.kind || "(empty)"} is not a kind; the kinds are ${[...KINDS, ...GATELESS_KINDS].join(", ")}`);
-    const ready = Object.keys(KIND_RULES).join(", ");
-    return fail(`kind: ${picked.kind} has no kind gate in this version of motion-kit (only ${ready} do), so the page cannot pass`, known ? (picked.kind as KindName) : null);
-  }
-  const kind = picked.kind as KindName;
-  const { rules } = await load();
+  const { kind } = picked;
+  if (!isKind(kind)) return fail(`kind: ${kind || "(empty)"} is not a kind; the kinds are ${KINDS.join(", ")}`);
+  const { rules } = await KIND_RULES[kind]();
+  const every = [...ALL_RULES, ...rules];
+  for (const name of only ?? []) if (!every.some((r) => r.name === name)) throw new Error(`the ${kind} gate has no rule named ${name}`);
   const trace = traceOf(dir, picked.bar);
-  const cuts = Array.isArray(trace?.cuts) ? trace.cuts.filter((c): c is number => typeof c === "number") : [];
-  const { input, spanMs, cut } = await inputAndSpan(file, kind, trace);
-  const stepped = steppedOf(trace);
-  const ctx: RuleContext = { kind, input, cuts, spanMs, causes: causesOf(input), stepped, tweens: tweensOf(trace), extents: extentsOf(trace), notes: [] };
-  // On a live or scroll page the input drives the motion: inside the input window, stepped values read as drawings.
-  const steppedInputRaw = kind === "live" || kind === "scroll";
-  let opened: Promise<GatePage> | undefined;
-  const page = () =>
-    (opened ??= openPage(file, { ...(ctx.input ? { input: ctx.input.samples } : {}), stepped, steppedInputRaw }).then((p) => {
-      // An idle page's probe already looked for its loops on the same seek frames.
-      const probed = ctx.input ? undefined : probedLoops.get(file);
-      if (probed) periodicMemo.set(p, probed);
-      probedLoops.delete(file);
-      return p;
-    }));
+  const cuts = cutsOf(trace);
+  const { input, spanMs, cut, page, stepped, declared } = await planOf(file, kind, trace);
+  const ctx: RuleContext = { kind, input, cuts, spanMs, causes: causesOf(input), stepped, declared: declared.names.filter((n) => !steppedOf(trace).includes(n)), tweens: tweensOf(trace), measured: measuredOf(trace), recorded: recordedValues(trace), notes: [] };
   const checks: Record<string, Check> = {
     audit: () => audited.failures,
-    noHook: async () => noHook(await page()),
-    zeroFrames: async () => zeroFrames(await (await page()).frames(0, spanMs)),
+    "stepped list": () => declared.problems,
+    noHook: async () => noHook(page),
+    zeroFrames: async () => zeroFrames(await page.frames(0, spanMs)),
     span: () => [...inputPastSpan(input, spanMs), ...(cut ? [sequenceCutLine(input)] : [])],
   };
-  for (const r of [...ALL_RULES, ...rules]) checks[r.name] = async () => r.check(await page(), ctx);
+  for (const r of every.filter((r) => !only || only.includes(r.name) || OPENING_RULES.includes(r.name))) checks[r.name] = checkOf(r, page, ctx);
   try {
-    return { ...(await runChecks(checks)), kind, distances: audited.distances, notes: [...notes, ...ctx.notes!] };
+    const verdict = await runChecks(checks, { notes: ctx.notes! });
+    return { ...verdict, ...(only && verdict.status === "passed" ? { status: "partial" } : {}), kind, distances: audited.distances, notes: [...notes, ...ctx.notes!] };
   } finally {
-    if (opened) await opened.then((p) => p.close()).catch(() => undefined);
+    await page.close().catch(() => undefined);
   }
 }

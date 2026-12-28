@@ -9,7 +9,7 @@
 // list (fault pages). "decoy" lists y under a small still box where nothing is drawn, and the dot under no value;
 // "index" reports y's unit as index while y still moves the dot as its own unit says. `halo`, when set, is reported
 // in the dot's record as it is. `x`, when set, is a second value's drawings ([ms, px] each, on the same period): it
-// moves the dot along x, and the record lists it beside y.
+// moves the dot along x, and the record lists it beside y. `stepped`, when set, is the page's own list of stepped values.
 const DRAWINGS = MOTION.drawings;
 const XS = MOTION.x || null;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -62,7 +62,7 @@ const objects = () => {
   if (MOTION.record === "decoy") return { objects: { dot: { box: boxOf(), moves: [] }, decoy: { box: [100, 100, 20, 20], moves: ["y"] } } };
   return { objects: { dot: { box: boxOf(), moves: MOTION.record === "malformed" ? "y" : XS ? ["y", "x"] : ["y"], ...("halo" in MOTION ? { halo: MOTION.halo } : {}) } } };
 };
-window.__state = () => ({ values: valuesAt(), events: {}, units: { y: MOTION.record === "index" ? "index" : unit, ...(XS ? { x: "px" } : {}) }, ...objects() });
+window.__state = () => ({ values: valuesAt(), events: {}, units: { y: MOTION.record === "index" ? "index" : unit, ...(XS ? { x: "px" } : {}) }, ...("stepped" in MOTION ? { stepped: MOTION.stepped } : {}), ...objects() });
 draw();
 if (!seekMode && !reduced) {
   let last = null, raf = 0;

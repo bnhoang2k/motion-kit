@@ -243,21 +243,24 @@ describe("the bar gate", () => {
     expect(withTweens([""])).toEqual(["trace.json: tweens must be a list of value names"]);
   });
 
-  it("accepts extents as a map from a value to its edge and 2 or more distinct parts", () => {
+  it("accepts measured as a list of distinct values, each read by a channel", () => {
     const reads = demoTrace().channels.map((c) => c.read as string);
-    const withExtents = (extents: unknown) => checkTrace({ ...demoTrace(), extents }).shape;
-    expect(withExtents({ [reads[0]!]: { edge: "top", parts: ["a", "b"] } })).toEqual([]);
-    expect(withExtents({ [reads[0]!]: { edge: "height", parts: ["a", "b", "c"] }, other: { edge: "left", parts: ["a", "b"] } })).toEqual([]);
-    expect(withExtents({})).toEqual([]);
-    expect(withExtents(["top"])).toEqual(["trace.json: extents must map each value name to { edge, parts }"]);
-    expect(withExtents("top")).toEqual(["trace.json: extents must map each value name to { edge, parts }"]);
-    expect(withExtents({ v: { edge: "middle", parts: ["a", "b"] } })).toEqual(["trace.json: extents.v.edge must be one of top, bottom, left, right, width, height"]);
-    expect(withExtents({ v: { parts: ["a", "b"] } })).toEqual(["trace.json: extents.v.edge must be one of top, bottom, left, right, width, height"]);
-    expect(withExtents({ v: { edge: "top", parts: ["a"] } })).toEqual(["trace.json: extents.v.parts must list 2 or more distinct object names"]);
-    expect(withExtents({ v: { edge: "top", parts: ["a", "a"] } })).toEqual(["trace.json: extents.v.parts must list 2 or more distinct object names"]);
-    expect(withExtents({ v: { edge: "top", parts: ["a", ""] } })).toEqual(["trace.json: extents.v.parts must list 2 or more distinct object names"]);
-    expect(withExtents({ v: { edge: "top", parts: "ab" } })).toEqual(["trace.json: extents.v.parts must list 2 or more distinct object names"]);
-    expect(withExtents({ v: null })).toEqual(["trace.json: extents.v must be { edge, parts }"]);
+    const withMeasured = (measured: unknown) => checkTrace({ ...demoTrace(), measured }).shape;
+    expect(withMeasured([reads[0]])).toEqual([]);
+    expect(withMeasured([reads[0], reads[0]])).toEqual(["trace.json: measured names a value twice"]);
+    expect(withMeasured([reads[0], "box"])).toEqual(["trace.json: measured names box, which no channel reads"]);
+    expect(withMeasured("y")).toEqual(["trace.json: measured must be a list of value names"]);
+    expect(withMeasured([""])).toEqual(["trace.json: measured must be a list of value names"]);
+  });
+
+  it("a measured value is still held to its recording, frame by frame", async () => {
+    // gate-demo with a 6 px jump in its lift, 400 ms long, that the original never made.
+    const html = demoFile("index.html").replace("values: { y, o }", "values: { y: y + (T > 1 && T < 1.4 ? 6 : 0), o }");
+    const run = (measured: string[]) => withBarCopy(DEMO, { "index.html": html, "trace.json": JSON.stringify({ ...demoTrace(), measured }) }, barGate);
+    expect(failing(await run([]))).toEqual(expect.arrayContaining(["trace", "suddenJumps"]));
+    const v = await run(["y"]);
+    expect(failing(v)).toEqual(["trace"]);
+    expect(v.failures[0]).toMatch(/^trace: dotY misses its trace at 2[345] of 241 samples; the worst is 6 px off/);
   });
 
   it("a stepped bar: the trace compares the drawings the original held, and suddenJumps judges them at the drawing rate", async () => {
@@ -330,7 +333,7 @@ describe("the bar gate", () => {
     expect(noCap).not.toBe(html);
     const v = await withBarCopy(WHEEL, { "index.html": noCap }, barGate);
     expect(failing(v)).toEqual(["realClockGap"]);
-    expect(v.failures).toEqual(expect.arrayContaining([expect.stringMatching(/^realClockGap: p moves [\d.]+ in the frame after the 2000 ms gap; its one-frame budget is [\d.]+$/)]));
+    expect(v.failures).toEqual(expect.arrayContaining([expect.stringMatching(/^realClockGap: p moves [\d.]+ in the frame after a gap of \d+ ms; its one-frame budget is [\d.]+; cap the loop's time step at 67 ms or less$/)]));
   });
 
   it("judges reduced motion over the trace's whole span: a page that smooths under reduced motion fails, with input after 3 s", async () => {

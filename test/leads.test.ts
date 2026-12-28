@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { FRAME_MS, type Frame, type InputSamples } from "../src/gate/harness.ts";
-import { fittedGains, leadNames, pressesOf, quantum, rawWindowEnd, restGains, stepLeads, type Gain, type Lead } from "../src/gate/leads.ts";
+import { fittedGains, leadNames, pressesOf, quantumOf, rawWindowEnd, restGains, stepLeads, stepSizes, type Gain, type Lead } from "../src/gate/leads.ts";
 import type { ObjectRecord } from "../src/gate/objects.ts";
-import { drawingsOf } from "../src/gate/poses.ts";
+import { drawingsOf, type Drawing } from "../src/gate/poses.ts";
 import { inputWindow } from "../src/gate/kind-gate.ts";
 import { HOLD_MS, series, stillTol } from "../src/gate/series.ts";
-import { OBJECT, seriesOf, VALUE } from "./stepped-cases.ts";
+import { holdsOf, OBJECT, seriesOf, VALUE } from "./stepped-cases.ts";
 
 /**
  * The input-window checks (leads.ts `stepLeads`) on pure frame series: a stepped value drawn per frame (seriesOf, one
@@ -19,17 +19,6 @@ const VIEW = { width: 1280, height: 720 };
 const LEAD_IN = 30;
 /** The frames after the input's last sample. */
 const TAIL = 40;
-
-/** Per-frame values as holds ([frames, value] runs), as SteppedCase `drawings` takes them. */
-function holdsOf(vs: number[]): [number, number][] {
-  const out: [number, number][] = [];
-  for (const v of vs) {
-    const last = out[out.length - 1];
-    if (last && last[1] === v) last[0]++;
-    else out.push([1, v]);
-  }
-  return out;
-}
 
 /**
  * A slider: `value(i)` is the stepped value in frame i (the dot's centre x, a `sizePx` dot), and the pointer is down at
@@ -117,6 +106,8 @@ describe("quantum", () => {
     const raw = seriesOf({ drawings: holdsOf(vs.flatMap((v) => [v, v])), slopes: { cx: 1, cy: 0 } });
     return drawingsOf(raw, VALUE, OBJECT, stillTol(series(raw, VALUE)), VIEW, false);
   };
+
+  const quantum = (drawings: Drawing[]) => quantumOf(stepSizes(drawings, () => true));
 
   it("is the median |Δvalue| of the non-zero drawing steps", () => {
     expect(quantum(ds([0, 12, 24, 60, 72]))).toBe(12);

@@ -1,4 +1,5 @@
-import { FRAME_MS, type Frame, type InputSamples } from "./harness.ts";
+import type { Frame, InputSamples } from "./harness.ts";
+import { FRAME_MS, median } from "./numbers.ts";
 import { rangeOf, series, stillEps, valueNames } from "./series.ts";
 import { VIEWPORT_CENTER } from "./synthetic-input.ts";
 
@@ -18,24 +19,73 @@ export type Cause = {
 };
 
 /** Scroll ticks closer together than this are one burst. */
-export const BURST_GAP_MS = 250;
+const BURST_GAP_MS = 250;
 
 const LOAD: Cause = { kind: "load", startMs: 0, stopMs: 0 };
 
+type PointerInput = Extract<InputSamples, { kind: "pointer" }>;
 type PointerSample = [number, number, number] | [number, number, number, 0 | 1];
 const isDown = (s: PointerSample) => s[3] !== 0;
+
+/** Every press in pointer samples `s`, in time order: the index of its first down sample, and of its lift, the next sample with `down` 0 (`s.length` when the input ends down). */
+function pressRows(s: PointerSample[]): { from: number; lift: number }[] {
+  return s.flatMap((q, i) => {
+    if (!isDown(q) || (i > 0 && isDown(s[i - 1]!))) return [];
+    const lift = s.findIndex((p, j) => j > i && !isDown(p));
+    return [{ from: i, lift: lift < 0 ? s.length : lift }];
+  });
+}
+
+/**
+ * A pointer input as a page that works in frames meets it: each sample at the first frame at or after its time, and the last
+ * of those that share a frame. A press and a lift each keep a frame of their own, so the spot a press lands on is never
+ * lost to the move after it. An input already on the frames comes back as it is.
+ */
+export function onFrames(input: PointerInput): PointerInput {
+  const out: PointerSample[] = [];
+  for (const q of input.samples as PointerSample[]) {
+    const last = out.at(-1);
+    let ms = onGrid(Math.ceil(q[0] / FRAME_MS - 1e-4) * FRAME_MS);
+    if (last && ms <= last[0] + 1e-6) {
+      const before = out.at(-2);
+      const lands = isDown(last) && !(before && isDown(before));
+      const shares = isDown(last) === isDown(q) && !lands;
+      ms = onGrid(last[0] + (shares ? 0 : FRAME_MS));
+      if (shares) out.pop();
+    }
+    out.push(Math.abs(ms - q[0]) < 1e-6 ? q : ([ms, ...q.slice(1)] as PointerSample));
+  }
+  return out.length === input.samples.length && out.every((q, i) => q === input.samples[i]) ? input : { kind: "pointer", samples: out as PointerInput["samples"] };
+}
+
+/** A lift this many times the usual gap between two samples after the last one comes from a hand that held still. A log's own times wander by less. */
+const LATE_LIFT = 1.5;
+
+/**
+ * The first press of a pointer input. `press` is its samples, from its first down sample to the last before its lift, and
+ * `upTo` the input to that same sample, the hover before the press included: what a page is played to meet that press alone.
+ * The pointer is up after its last sample. A recording logs no sample while the hand holds still, so a lift that comes later
+ * than the press's next sample would (LATE_LIFT times its usual gap, a frame at least) means the hand held its place until
+ * then: `held` is true, and both end in one more down sample, there at the lift. `gapMs` is that usual gap. A recording may start with the pointer
+ * moving but not down. With no press in it both hold no press sample.
+ */
+export function firstPress(input: PointerInput): { press: PointerInput; upTo: PointerInput; held: boolean; gapMs: number } {
+  const s = input.samples as PointerSample[];
+  const { from, lift } = pressRows(s)[0] ?? { from: s.length, lift: s.length };
+  const [last, up] = [s[lift - 1], s[lift]];
+  const gaps = s.slice(from + 1, lift).map((q, i) => q[0] - s[from + i]![0]);
+  const usual = Math.max(FRAME_MS, gaps.length > 0 ? median(gaps) : 0);
+  const hold: PointerSample[] = last && up && up[0] - last[0] > LATE_LIFT * usual ? [[up[0], last[1], last[2], 1]] : [];
+  const cut = (at: number): PointerInput => ({ kind: "pointer", samples: [...s.slice(at, lift), ...hold] as PointerInput["samples"] });
+  return { press: cut(from), upTo: cut(0), held: hold.length > 0, gapMs: usual };
+}
 
 /** Every cause in `input`, in time order. */
 export function causesOf(input: InputSamples | null): Cause[] {
   if (!input || input.samples.length === 0) return [{ ...LOAD }];
   if (input.kind === "pointer") {
     const s = input.samples as PointerSample[];
-    const out: Cause[] = [];
-    for (let i = 0; i < s.length; i++) {
-      if (!isDown(s[i]!) || (i > 0 && isDown(s[i - 1]!))) continue;
-      const lift = s.findIndex((q, j) => j > i && !isDown(q));
-      out.push({ kind: "press", startMs: s[i]![0], stopMs: (lift < 0 ? s[s.length - 1]! : s[lift]!)[0], at: [s[i]![1], s[i]![2]] });
-    }
+    const out = pressRows(s).map(({ from, lift }): Cause => ({ kind: "press", startMs: s[from]![0], stopMs: s[Math.min(lift, s.length - 1)]![0], at: [s[from]![1], s[from]![2]] }));
     return out.length > 0 ? out : [{ ...LOAD }];
   }
   const out: Cause[] = [];

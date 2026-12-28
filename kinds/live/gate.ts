@@ -1,4 +1,7 @@
-import { FRAME_MS, type Frame, type GatePage, type InputSamples } from "../../src/gate/harness.ts";
+import { firstPress, onFrames } from "../../src/gate/causes.ts";
+import { cutAt } from "../../src/gate/cuts.ts";
+import type { Frame, GatePage, InputSamples } from "../../src/gate/harness.ts";
+import { FRAME_MS } from "../../src/gate/numbers.ts";
 import { forLoops, rangeOf, reopen, round, series, spanOf, stillEps, valueNames, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
 import { rules as idleRules } from "../idle/gate.ts";
 import { fittedGains, leadWindow, steppedLeads, tracks, type Track } from "../../src/gate/leads.ts";
@@ -10,8 +13,9 @@ import { inputChanges, inputSpan } from "../../src/gate/synthetic-input.ts";
 /**
  * The live rules (kinds/live/rules.md): it follows the input, a release starts from the hand's
  * speed, and a regrab mid-settle picks up with no jump. Each rule judges the input's first press:
- * down at the first pointer sample, a move at each sample, up after the last sample before the first
- * one with down 0. Every rule runs on the fixed clock.
+ * down at the first pointer sample that is down (a hand may hover before it), a move at each sample, up
+ * after the last sample before the next one with down 0, or at that one when the hand held still before it
+ * (firstPress). Every rule runs on the fixed clock.
  */
 
 /** A value follows when it moves in at least this share of the drag's steps where the hand moves. */
@@ -35,27 +39,58 @@ const REGRAB_HOLD_FRAMES = 18;
 const JUMP_SHARE = 0.01;
 
 type Pointer = Extract<InputSamples, { kind: "pointer" }>;
+type Sample = [number, number, number] | [number, number, number, 0 | 1];
 
 /**
- * The first press of the input: the samples before the first one with down 0. The live rules judge
- * this press only, so a recorded input with a second press (a bar's trace.json) is judged the same
- * way as a one-press input.
+ * The first press of the input (`press`), and the input up to it (firstPress). The live rules judge
+ * this press only, so a recorded input that hovers first or presses again (a bar's trace.json) is
+ * judged the same way as a one-press input. A recording's times fall between frames, where a page that
+ * works in frames shows a part of a step that no one sees, so the samples are read on the frames (onFrames).
+ * `lastMs` is how long the hand's last move took: the time between the last two samples, but no more than the
+ * recording's usual gap (a pause before the last move is no part of it), a frame at least, and a frame for a hand that
+ * held still.
  */
-function pointer(ctx: RuleContext): Pointer {
+function pointer(ctx: RuleContext): { press: Pointer; upTo: Pointer; lastMs: number } {
   if (ctx.input?.kind !== "pointer") throw new Error("the live rules need pointer input");
-  const lift = ctx.input.samples.findIndex((s) => s[3] === 0);
-  return lift < 0 ? ctx.input : { kind: "pointer", samples: ctx.input.samples.slice(0, lift) };
+  const { upTo: raw, held, gapMs } = firstPress(ctx.input);
+  const upTo = onFrames(raw);
+  const { press } = firstPress(upTo);
+  const [last, before] = [press.samples.at(-1), press.samples.at(-2)];
+  return { press, upTo, lastMs: last && before && !held ? Math.max(FRAME_MS, Math.min(last[0] - before[0], gapMs)) : FRAME_MS };
+}
+
+/** How long after its last sample a press lifts, in ms: at once, but at a time of its own, so a page sees the last sample while the hand is down. */
+const LIFT_MS = 0.01;
+
+/** The samples of `input`, which ends down, and its lift as a sample of its own: a page may read the `down` flag only. */
+function lifted(input: Pointer): Sample[] {
+  const last = input.samples[input.samples.length - 1]!;
+  return [...input.samples, [last[0] + LIFT_MS, last[1], last[2], 0]];
+}
+
+/** `read` on a run of the input's first press alone, with the hover before it: what comes after its lift cannot change what it reads. */
+async function onFirstPress<T>(page: GatePage, ctx: RuleContext, read: (alone: GatePage) => Promise<T>): Promise<T> {
+  const { upTo } = pointer(ctx);
+  // An input on the frames that ends down on its first press is that press alone.
+  const alone = upTo.samples.length === ctx.input!.samples.length && upTo.samples.every((q, i) => q === ctx.input!.samples[i]) ? page : await reopen(page, { input: lifted(upTo) });
+  try {
+    return await read(alone);
+  } finally {
+    if (alone !== page) await alone.close();
+  }
 }
 
 const follows: KindRule = {
   name: "follows",
   async check(page, ctx) {
-    const { start, end } = inputSpan(pointer(ctx));
+    const { press } = pointer(ctx);
+    if (press.samples.length === 0) return ["follows: the input never presses, so there is no drag to judge"];
+    const { start, end } = inputSpan(press);
     const frames = await page.frames(0, spanOf(ctx));
     // A hand logged less often than once a frame holds its place between samples, and a value that follows it 1:1 cannot
     // move in a frame where the hand does not. So a step counts when a move of the hand falls in it: the page sees a
     // sample at the first frame at or after the sample's time.
-    const moves = inputChanges(pointer(ctx), { flags: false, end: false });
+    const moves = inputChanges(press, { flags: false, end: false });
     const inDrag: number[] = [];
     const moved: number[] = [];
     for (let i = 0; i + 1 < frames.length; i++) {
@@ -80,49 +115,49 @@ const follows: KindRule = {
     else if (best.share < FOLLOW_SHARE) out.push(`follows: the value that follows best, ${best.name}, moves in only ${Math.round(best.share * 100)}% of the drag's frames; a live page follows the input in ${FOLLOW_SHARE * 100}% or more`);
     // From the drag's first sample until the values rest after it, a stepped value reads raw: its drawings may not run
     // ahead of the hand or jump off it (leads.ts).
-    if (ctx.stepped?.length) out.push(...(await steppedLeads(page, ctx, pointer(ctx), "follows", fittedGains)));
+    if (ctx.stepped?.length) out.push(...(await steppedLeads(page, ctx, press, "follows", fittedGains)));
     return out;
   },
 };
 
+type Values = Record<string, number>;
+
 const releaseSpeed: KindRule = {
   name: "releaseSpeed",
   async check(page, ctx) {
-    const { start, end } = inputSpan(pointer(ctx));
-    const at = async (ms: number) => {
-      await page.seek(ms);
-      return (await page.state()).values;
-    };
-    const frames = await page.frames(0, spanOf(ctx));
-    const before = await at(end - FRAME_MS);
-    const atRelease = await at(end);
-    // A page may see the release in the frame after the last sample, so both frames are probed.
-    const probes: [Record<string, number>, Record<string, number>][] = [];
-    for (const b of [end, end + FRAME_MS]) probes.push([await at(b), await at(b + RELEASE_PROBE_MS)]);
-    let best: { name: string; share: number } | null = null;
-    const inDrag = frames.filter((f) => f.ms >= start - 1e-6 && f.ms <= end + 1e-6);
-    for (const n of valueNames(frames)) {
-      const d = (atRelease[n] ?? Number.NaN) - (before[n] ?? Number.NaN);
-      if (!(Math.abs(d) > stillEps(rangeOf(series(frames, n))))) continue;
-      // A step with a cut in it may jump by design, so it does not set the hand's pace.
-      const v = series(inDrag, n);
-      const cutIn = (i: number) => ctx.cuts.some((c) => c > inDrag[i]!.ms + 1e-6 && c <= inDrag[i + 1]!.ms + 1e-6);
-      const peak = Math.max(0, ...v.slice(1).map((x, i) => (cutIn(i) ? 0 : Math.abs(x - v[i]!))).filter(Number.isFinite));
-      if (Math.abs(d) < HELD_SHARE * peak) continue;
-      const perMs = d / FRAME_MS;
-      const share = Math.max(...probes.map(([a, b]) => ((b[n] ?? Number.NaN) - (a[n] ?? Number.NaN)) / RELEASE_PROBE_MS / perMs));
-      if (best === null || share > best.share) best = { name: n, share };
-    }
-    // No value moved in the drag's last frame (that is the follows rule's failure), or the hand held still there.
-    if (best === null || best.share >= RELEASE_SHARE) return [];
-    return [`releaseSpeed: at release, ${best.name} leaves at ${Math.round(best.share * 100)}% of its speed in the drag's last frame; a release starts from the hand's speed (${RELEASE_SHARE * 100}% or more)`];
+    const input = pointer(ctx);
+    // A hand that never presses lets nothing go: `follows` says so.
+    return input.press.samples.length === 0 ? [] : onFirstPress(page, ctx, (alone) => releaseSpeedOn(alone, input, ctx));
   },
 };
 
+/** The release rule on `alone`, a run of the first press only: its hand is up right after `press` ends. The hand's speed is read over its last move, `lastMs` long. */
+async function releaseSpeedOn(alone: GatePage, { press, lastMs }: ReturnType<typeof pointer>, ctx: RuleContext): Promise<string[]> {
+  const { start, end } = inputSpan(press);
+  const frames = await alone.frames(0, spanOf(ctx));
+  // A page may see the release in the frame after the last sample, so both frames are probed.
+  const [before, atRelease, onNext, probed, probedNext] = (await alone.framesAt([end - lastMs, end, end + FRAME_MS, end + RELEASE_PROBE_MS, end + FRAME_MS + RELEASE_PROBE_MS])).map((f) => f.values) as [Values, Values, Values, Values, Values];
+  const probes: [Values, Values][] = [[atRelease, probed], [onNext, probedNext]];
+  let best: { name: string; share: number } | null = null;
+  const inDrag = frames.filter((f) => f.ms >= start - 1e-6 && f.ms <= end + 1e-6);
+  for (const n of valueNames(frames)) {
+    const d = (atRelease[n] ?? Number.NaN) - (before[n] ?? Number.NaN);
+    if (!(Math.abs(d) > stillEps(rangeOf(series(frames, n))))) continue;
+    // A step with a cut in it may jump by design, so it does not set the hand's pace.
+    const v = series(inDrag, n);
+    const peak = Math.max(0, ...v.slice(1).map((x, i) => (cutAt(ctx.cuts, inDrag[i]!.ms) ? 0 : Math.abs(x - v[i]!))).filter(Number.isFinite));
+    if (Math.abs(d) < HELD_SHARE * peak) continue;
+    const perMs = d / lastMs;
+    const share = Math.max(...probes.map(([a, b]) => ((b[n] ?? Number.NaN) - (a[n] ?? Number.NaN)) / RELEASE_PROBE_MS / perMs));
+    if (best === null || share > best.share) best = { name: n, share };
+  }
+  // No value moved in the drag's last frame (that is the follows rule's failure), or the hand held still there.
+  if (best === null || best.share >= RELEASE_SHARE) return [];
+  return [`releaseSpeed: at release, ${best.name} leaves at ${Math.round(best.share * 100)}% of its speed in the drag's last frame; a release starts from the hand's speed (${RELEASE_SHARE * 100}% or more)`];
+}
+
 /** A press grabs the page when, while the pointer holds still, a tracked value covers at most this share of its way to rest. */
 const HOLD_SHARE = 0.25;
-
-type Sample = [number, number, number] | [number, number, number, 0 | 1];
 
 /**
  * A regrab mid-settle picks up with no jump. It runs on the fixed clock: one `?seek` input holds
@@ -135,7 +170,7 @@ type Sample = [number, number, number] | [number, number, number, 0 | 1];
  * is judged. The press must grab: while it holds still, a tracked value that was still on its way
  * to rest covers at most 25% of that way (a tracked value already at rest is not judged; when all
  * are, the rule fails, because there is nothing to test). And no value may jump. The rest and each
- * value's range come from a run of the first press alone: a second press would move the rest. With
+ * value's range come from a run of the first press alone, with the hover before it: a second press would move the rest. With
  * no value that tracks the pointer, the press cannot be aimed, and the rule fails. A drag that commits
  * runs its handle off at its own speed, and the handle stays gone from then on: then there is nothing to
  * grab, and the rule passes with a note (`handleRanOff`), whether the hand let go after the handle was gone or while it ran.
@@ -144,21 +179,16 @@ const regrab: KindRule = {
   name: "regrab",
   async check(page, ctx) {
     const input = pointer(ctx);
-    const alone = input.samples.length === ctx.input!.samples.length ? page : await reopen(page, { input: input.samples });
-    try {
-      return await regrabFrom(alone, page, input, ctx);
-    } finally {
-      if (alone !== page) await alone.close();
-    }
+    return input.press.samples.length === 0 ? [] : onFirstPress(page, ctx, (alone) => regrabFrom(alone, page, input, ctx));
   },
 };
 
 /** The regrab rule on `alone`, a run of the first press only. Each regrab run reopens `page` with its own input. */
-async function regrabFrom(alone: GatePage, page: GatePage, input: Pointer, ctx: RuleContext): Promise<string[]> {
+async function regrabFrom(alone: GatePage, page: GatePage, { press, upTo }: ReturnType<typeof pointer>, ctx: RuleContext): Promise<string[]> {
   const frames = await alone.frames(0, spanOf(ctx));
-  const followed = tracks(frames, input);
+  const followed = tracks(frames, press);
   if (followed.length === 0) return ["regrab: cannot aim a regrab: no value tracks the pointer"];
-  const { start, end } = inputSpan(input);
+  const { start, end } = inputSpan(press);
   const pressMs = end + REGRAB_AFTER_FRAMES * FRAME_MS;
   const holdEnd = pressMs + REGRAB_HOLD_FRAMES * FRAME_MS;
   const valuesAt = async (ms: number) => {
@@ -166,8 +196,7 @@ async function regrabFrom(alone: GatePage, page: GatePage, input: Pointer, ctx: 
     return (await alone.state()).values;
   };
   const grabbed = await valuesAt(start);
-  const first = input.samples[0]!;
-  const last = input.samples[input.samples.length - 1]!;
+  const first = press.samples[0]!;
   const rest = frames[frames.length - 1]!.values;
   const index = (fs: Frame[], ms: number) => fs.reduce((k, f, i) => (f.ms <= ms + 1e-6 ? i : k), 0);
   let verdict: string[] | null = null;
@@ -176,7 +205,7 @@ async function regrabFrom(alone: GatePage, page: GatePage, input: Pointer, ctx: 
     const aim: [number, number] = [first[1], first[2]];
     for (const t of followed) aim[t.axis - 1] = first[t.axis] + ((handle[t.name] ?? 0) - (grabbed[t.name] ?? 0)) / t.slope;
     const [x, y] = aim;
-    const samples: Sample[] = [...input.samples, [end + 1, last[1], last[2], 0]];
+    const samples = lifted(upTo);
     for (let k = 0; k <= REGRAB_HOLD_FRAMES; k++) samples.push([pressMs + k * FRAME_MS, x, y, 1]);
     const run = await reopen(page, { input: samples });
     let rf: Frame[];
@@ -289,4 +318,4 @@ async function handleRanOff(page: GatePage, frames: Frame[], followed: Track[], 
 export const rules: KindRule[] = [follows, releaseSpeed, regrab, ...idleRules.map(forLoops)];
 
 /** The stepped values `follows` judges inside the input window, on the first press, which the envelope rule leaves to it. */
-export const inputLeads = (page: GatePage, ctx: RuleContext) => leadWindow(page, ctx, pointer(ctx), fittedGains);
+export const inputLeads = (page: GatePage, ctx: RuleContext) => leadWindow(page, ctx, pointer(ctx).press, fittedGains);

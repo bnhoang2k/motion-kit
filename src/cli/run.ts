@@ -77,7 +77,7 @@ function knobsSource(cfg: ReturnType<typeof resolve>, kinds: KindName[]): string
   return `/* motion-kit:knobs */\nconst KNOBS = ${JSON.stringify(out, null, 2)};\n`;
 }
 
-export const PLAYWRIGHT_INSTALL = playwrightInstall("gate");
+const PLAYWRIGHT_INSTALL = playwrightInstall("gate");
 
 export interface GateDeps {
   /** Resolves to Playwright, or null when it cannot be imported. Tests replace it. */

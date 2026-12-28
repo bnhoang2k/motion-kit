@@ -7,7 +7,7 @@ type Launcher = { chromium: { launch(o: { headless: boolean }): Promise<{ close(
  * True when Playwright imports and its Chromium starts. `playwrightOrNull` replaces the real import in tests. The
  * harness loads only here, so nothing else in the CLI imports Playwright.
  */
-export async function chromiumReady(playwrightOrNull?: () => Promise<unknown>): Promise<boolean> {
+export async function chromiumReady(playwrightOrNull: (() => Promise<unknown>) | undefined): Promise<boolean> {
   const load = playwrightOrNull ?? (await import("../gate/harness.ts")).playwrightOrNull;
   const pw = (await load()) as Launcher | null;
   if (pw === null) return false;

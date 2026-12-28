@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { audit, literalExemption } from "../src/gate/audit.ts";
-import { base } from "./knob-base.ts";
 
 const KIND = '<meta name="motion-kit-kind" content="idle">';
 const BAR = '<meta name="motion-kit-bar" content="99-fake-loop">';
@@ -116,6 +115,27 @@ describe("the static audit", () => {
     expect(audit(html).failures).toEqual([]);
   });
 
+  it("passes a duration marked as timing no motion: a time limit is not an animation", () => {
+    const html = page(KIND, "const START_LIMIT_MS = 8000; // motion-kit:not-motion\nload({ wait: '8s' }); // motion-kit:not-motion");
+    expect(audit(html).failures).toEqual([]);
+  });
+
+  it.each([
+    ["no marker", "const START_LIMIT_MS = 8000;", "START_LIMIT_MS = 8000 is a duration"],
+    ["the marker on the line above", "// motion-kit:not-motion\nconst START_LIMIT_MS = 8000;", "START_LIMIT_MS = 8000 is a duration"],
+    ["the clock marker, which excuses a time read only", "const fadeMs = 300; // motion-kit:clock", "fadeMs = 300 is a duration"],
+    ["an easing", "const easing = 'ease-out'; // motion-kit:not-motion", "ease-out is an easing"],
+    ["a spring", "const o = { stiffness: 300 }; // motion-kit:not-motion", "stiffness = 300 is a spring value"],
+    ["a loop period", "const loopPeriod = 4; // motion-kit:not-motion", "loopPeriod = 4 is a loop period"],
+  ])("still fails a literal with %s", (_, script, want) => {
+    expect(audit(page(KIND, script)).failures).toEqual(expect.arrayContaining([expect.stringContaining(want)]));
+  });
+
+  it("reads no marker in CSS: a time there is always motion", () => {
+    const html = page(KIND, "", "<style>#dot { transition: opacity 0.3s } /* motion-kit:not-motion */</style>");
+    expect(audit(html).failures).toHaveLength(1);
+  });
+
   it("skips the literal check when asked: a copied bar keeps its numbers", () => {
     const html = page(BAR, "const fadeMs = 300;\nconst spring = { stiffness: 300 };", "<style>#dot { transition: opacity 0.3s ease-out }</style>");
     expect(audit(html, [], { literals: false })).toEqual({ failures: [], distances: [] });
@@ -159,12 +179,12 @@ describe("the static audit", () => {
 
   it("reports each KNOBS value's distance from its base, as information", () => {
     const html = page(KIND, KNOBS);
-    expect(audit(html)).toEqual({ failures: [], distances: [`idle.period 6.0 s, 50% above base ${base("idle.period", "4.0 s")}`] });
+    expect(audit(html)).toEqual({ failures: [], distances: [`idle.period 6.0 s, 50% above base 4.0 s`] });
   });
 
   it("reads a hand-edited KNOBS block, and fails one that holds an unknown knob", () => {
     const edited = page(KIND, "const KNOBS = { idle: { period: 4, }, };");
-    expect(audit(edited)).toEqual({ failures: [], distances: [`idle.period 4.0 s, at base ${base("idle.period", "4.0 s")}`] });
+    expect(audit(edited)).toEqual({ failures: [], distances: [`idle.period 4.0 s, at base 4.0 s`] });
     const unknown = page(KIND, 'const KNOBS = { "idle": { "speed": 2 } };');
     expect(audit(unknown).failures).toEqual(["audit: line 2: KNOBS.idle.speed: unknown knob: idle.speed"]);
   });

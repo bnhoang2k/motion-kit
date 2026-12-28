@@ -1,28 +1,40 @@
 import { DEFAULTS } from "./defaults.ts";
+import { isObj, show, type Obj } from "./guards.ts";
 import { KINDS, KNOB_FIELDS, knobProblems } from "./kinds.ts";
 import { MOVES } from "./types.ts";
 
 export const LIMITS = {
   bounce: [0, 0.4],
+  /** A feel with "medium": "film". Rendered video needs a bigger overshoot to read on screen. */
+  filmBounce: [0, 0.8],
   visualDuration: [0.05, 1.5],
   stagger: [0, 0.2],
   amount: [0.5, 1.5],
   reducedFade: [0.05, 0.5],
 } as const;
 
-const NAME = /^[a-z][a-z0-9-]*$/;
-type Obj = Record<string, unknown>;
-const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+/** The limits that hold for one feel: a film feel may bounce further. The one place that turns a medium into numbers. */
+export const limitsFor = (feel: { medium?: unknown }): Omit<typeof LIMITS, "bounce" | "filmBounce"> & { bounce: readonly [number, number] } => {
+  const { filmBounce, ...rest } = LIMITS;
+  return { ...rest, bounce: feel.medium === "film" ? filmBounce : LIMITS.bounce };
+};
 
-function inRange(errs: string[], path: string, v: unknown, [lo, hi]: readonly [number, number]): void {
+const NAME = /^[a-z][a-z0-9-]*$/;
+
+function inRange(errs: string[], path: string, v: unknown, [lo, hi]: readonly [number, number], hint = ""): void {
   if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) {
-    errs.push(`${path}: must be a number from ${lo} to ${hi}, got ${JSON.stringify(v)}`);
+    errs.push(`${path}: must be a number from ${lo} to ${hi}, got ${show(v)}${hint}`);
   }
+}
+
+const MEDIUMS = ["ui", "film"] as const;
+function checkMedium(errs: string[], path: string, v: unknown): void {
+  if (v !== undefined && !(MEDIUMS as readonly unknown[]).includes(v)) errs.push(`${path}: must be "ui" or "film", got ${show(v)}`);
 }
 
 const NAME_RULE = "name must be lowercase letters, digits and dashes";
 const MOVE_KEYS = ["visualDuration", "bounce", "amount", "reduced"] as const;
-const FEEL_KEYS = ["extends", "describe", "stagger", "moves"] as const;
+const FEEL_KEYS = ["extends", "describe", "medium", "stagger", "moves"] as const;
 const TOP_KEYS = ["version", "reducedFade", "feels", "use", "kinds"] as const;
 const isMove = (m: string): boolean => (MOVES as readonly string[]).includes(m);
 const unknownMove = (path: string): string => `${path}: unknown move (allowed: ${MOVES.join(", ")})`;
@@ -38,7 +50,7 @@ function unknownKeys(errs: string[], path: string, o: Obj, allowed: readonly str
 }
 
 function typeOf(errs: string[], path: string, v: unknown, type: "string" | "number"): void {
-  if (typeof v !== type) errs.push(`${path}: must be a ${type}, got ${JSON.stringify(v)}`);
+  if (typeof v !== type) errs.push(`${path}: must be a ${type}, got ${show(v)}`);
 }
 
 const allowedKnobs = (kind: string): string[] => Object.keys(KNOB_FIELDS).filter((f) => f.startsWith(`${kind}.`)).map((f) => f.slice(kind.length + 1));
@@ -74,7 +86,7 @@ function walkKinds(errs: string[], kinds: unknown, check: (path: string, field: 
 function knobShape(path: string, field: string, value: unknown): string[] {
   const errs: string[] = [];
   if (KNOB_FIELDS[field]!.shape === "number") typeOf(errs, path, value, "number");
-  else if (!isObj(value)) errs.push(`${path}: must be an object, got ${JSON.stringify(value)}`);
+  else if (!isObj(value)) errs.push(`${path}: must be an object, got ${show(value)}`);
   else {
     unknownKeys(errs, path, value, ["visualDuration", "bounce"]);
     for (const k of ["visualDuration", "bounce"]) if (value[k] !== undefined) typeOf(errs, `${path}.${k}`, value[k], "number");
@@ -90,7 +102,7 @@ export function validateOverrides(o: unknown): string[] {
   const errs: string[] = [];
   if (!isObj(o)) return ["config: must be an object"];
   unknownKeys(errs, "", o, TOP_KEYS);
-  if (o.version !== undefined && o.version !== 1 && o.version !== 2) errs.push(`version: expected 1 or 2, got ${JSON.stringify(o.version)}`);
+  if (o.version !== undefined && o.version !== 1 && o.version !== 2) errs.push(`version: expected 1 or 2, got ${show(o.version)}`);
   if (o.kinds !== undefined) {
     if (o.version !== 2) errs.push("kinds: needs version 2");
     walkKinds(errs, o.kinds, knobShape);
@@ -112,6 +124,7 @@ export function validateOverrides(o: unknown): string[] {
         unknownKeys(errs, p, feel, FEEL_KEYS);
         if (feel.extends !== undefined) typeOf(errs, `${p}.extends`, feel.extends, "string");
         if (feel.describe !== undefined) typeOf(errs, `${p}.describe`, feel.describe, "string");
+        checkMedium(errs, `${p}.medium`, feel.medium);
         if (feel.stagger !== undefined) typeOf(errs, `${p}.stagger`, feel.stagger, "number");
         if (feel.moves === undefined) continue;
         if (!isObj(feel.moves)) {
@@ -152,7 +165,7 @@ export function validateOverrides(o: unknown): string[] {
 export function validate(cfg: unknown): string[] {
   const errs: string[] = [];
   if (!isObj(cfg)) return ["config: must be an object"];
-  if (cfg.version !== 1 && cfg.version !== 2) errs.push(`version: expected 1 or 2, got ${JSON.stringify(cfg.version)}`);
+  if (cfg.version !== 1 && cfg.version !== 2) errs.push(`version: expected 1 or 2, got ${show(cfg.version)}`);
   if (cfg.kinds !== undefined) {
     if (cfg.version !== 2) errs.push("kinds: needs version 2");
     walkKinds(errs, cfg.kinds, knobProblems);
@@ -169,6 +182,8 @@ export function validate(cfg: unknown): string[] {
       continue;
     }
     if (typeof feel.describe !== "string") errs.push(`${p}.describe: missing`);
+    checkMedium(errs, `${p}.medium`, feel.medium);
+    const film = feel.medium === "film";
     if (feel.stagger === undefined) errs.push(`${p}.stagger: missing`);
     else inRange(errs, `${p}.stagger`, feel.stagger, LIMITS.stagger);
     const moves = isObj(feel.moves) ? feel.moves : {};
@@ -181,9 +196,12 @@ export function validate(cfg: unknown): string[] {
         continue;
       }
       unknownKeys(errs, mp, mv, MOVE_KEYS);
-      for (const k of ["visualDuration", "bounce"] as const) {
-        if (mv[k] === undefined) errs.push(`${mp}.${k}: missing`);
-        else inRange(errs, `${mp}.${k}`, mv[k], LIMITS[k]);
+      if (mv.visualDuration === undefined) errs.push(`${mp}.visualDuration: missing`);
+      else inRange(errs, `${mp}.visualDuration`, mv.visualDuration, LIMITS.visualDuration);
+      if (mv.bounce === undefined) errs.push(`${mp}.bounce: missing`);
+      else {
+        const filmFixes = !film && typeof mv.bounce === "number" && mv.bounce > LIMITS.bounce[1] && mv.bounce <= LIMITS.filmBounce[1];
+        inRange(errs, `${mp}.bounce`, mv.bounce, limitsFor(feel).bounce, filmFixes ? ` (a feel with "medium": "film" allows up to ${LIMITS.filmBounce[1]})` : "");
       }
       if (mv.amount !== undefined) inRange(errs, `${mp}.amount`, mv.amount, LIMITS.amount);
       if (mv.reduced !== "instant" && mv.reduced !== "fade") errs.push(`${mp}.reduced: must be "instant" or "fade"`);
@@ -196,7 +214,7 @@ export function validate(cfg: unknown): string[] {
       const feelNames = new Set(Object.keys(feels));
       for (const [surface, feel] of Object.entries(cfg.use)) {
         checkSurface(errs, surface, feelNames);
-        if (typeof feel !== "string" || !Object.hasOwn(feels, feel)) errs.push(`use.${surface}: unknown feel ${JSON.stringify(feel)}`);
+        if (typeof feel !== "string" || !Object.hasOwn(feels, feel)) errs.push(`use.${surface}: unknown feel ${show(feel)}`);
       }
     }
   }

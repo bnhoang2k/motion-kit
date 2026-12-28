@@ -1,9 +1,10 @@
-import { FRAME_MS, type Frame } from "../src/gate/harness.ts";
+import { cutAt } from "../src/gate/cuts.ts";
+import { FRAME_MS, type Frame, type GatePage } from "../src/gate/harness.ts";
 import { IDLE_PERIODS_READ, SETTLE_MS, SPAN_MS } from "../src/gate/kind-gate.ts";
-import { explainedBy, fitSlopes, type Box, type ObjectFit, type Slopes } from "../src/gate/objects.ts";
+import { fitSlopes, type Box, type ObjectFit, type Slopes } from "../src/gate/objects.ts";
 import { LOOP_PERIOD_MS, PERIODIC_SCAN_MS } from "../src/gate/periodic.ts";
-import { drawingsOf, stepPops, type Drawing, type StepPop } from "../src/gate/poses.ts";
-import { MOVE_READ_AHEAD_MS } from "../src/gate/self-checks.ts";
+import { drawingsOf, type Drawing, type StepPop } from "../src/gate/poses.ts";
+import { drawingJumps } from "../src/gate/self-checks.ts";
 import { series, stillTol } from "../src/gate/series.ts";
 import { HONEST, oneWaySlideshow, REVIEWED_FAULTY, REVIEWED_HONEST, sweepPage, sweepSlug, type SteppedPage, type SweepSpec } from "./bars/stepped-pages.ts";
 
@@ -61,10 +62,10 @@ function unitSlopes(unit: string, size: number): Slopes {
 export const unitOf = (c: SteppedCase) => c.unit ?? "px";
 
 /** A case's viewport, as GatePage `viewport()` gives it. */
-export const viewOf = (c: SteppedCase) => ({ width: (c.viewport ?? VIEWPORT)[0], height: (c.viewport ?? VIEWPORT)[1] });
+const viewOf = (c: SteppedCase) => ({ width: (c.viewport ?? VIEWPORT)[0], height: (c.viewport ?? VIEWPORT)[1] });
 
 /** The values a case reports, the stepped one first: those its object's record lists in `moves`. */
-export const movesOf = (c: SteppedCase) => [VALUE, ...(c.other ? [OTHER] : []), ...(c.more ?? []).map((_, k) => moreName(k))];
+const movesOf = (c: SteppedCase) => [VALUE, ...(c.other ? [OTHER] : []), ...(c.more ?? []).map((_, k) => moreName(k))];
 
 /** Holds expanded to one value per frame. */
 const perFrame = (holds: [frames: number, value: number][]) => holds.flatMap(([n, v]) => Array<number>(n).fill(v));
@@ -141,21 +142,27 @@ export type Motion = {
 
 const total = (t: Timed) => t.reduce((s, [ms]) => s + ms, 0);
 
-/** The value timed list `t` shows at `ms`: the last drawing started by then (within 1e-6 ms), each period when `loop`. */
-function timedAt(t: Timed, ms: number, loop: boolean): number {
-  const period = total(t);
-  const u = loop ? ms - period * Math.floor(ms / period + 1e-9) : ms;
-  let [start, v] = [0, t[0]![1]];
-  for (const [d, x] of t) {
-    if (start > u + 1e-6) break;
-    v = x;
-    start += d;
-  }
-  return v;
+/**
+ * What timed list `t` shows at each of the first `n` frames: the last drawing started by then (within 1e-6 ms), each
+ * period when `loop`. The frames go forward through the list together, so it is walked once a period.
+ */
+function sampled(t: Timed, n: number, loop: boolean): number[] {
+  const starts = [0];
+  for (const [d] of t) starts.push(starts[starts.length - 1]! + d);
+  const period = starts[t.length]!;
+  let [k, before] = [0, 0];
+  return Array.from({ length: n }, (_, f) => {
+    const ms = f * FRAME_MS;
+    const u = loop ? ms - period * Math.floor(ms / period + 1e-9) : ms;
+    if (u < before) k = 0;
+    before = u;
+    while (k + 1 < t.length && starts[k + 1]! <= u + 1e-6) k++;
+    return t[k]![1];
+  });
 }
 
 /** Per-frame values gathered into [frames, value] holds. */
-function holdsOf(vs: number[]): [frames: number, value: number][] {
+export function holdsOf(vs: number[]): [frames: number, value: number][] {
   const out: [number, number][] = [];
   for (const v of vs) {
     const last = out[out.length - 1];
@@ -170,7 +177,7 @@ function holdsOf(vs: number[]): [frames: number, value: number][] {
  * LOOP_PERIOD_MS is read IDLE_PERIODS_READ periods and at least SPAN_MS; a longer loop to PERIODIC_SCAN_MS; a motion
  * that stops is read SETTLE_MS past its last drawing, at least SPAN_MS. Never past PERIODIC_SCAN_MS.
  */
-export function spanOfMotion(m: Motion): number {
+function spanOfMotion(m: Motion): number {
   const period = total(m.value);
   if (m.loop) return period >= LOOP_PERIOD_MS[0] - 1e-6 && period <= LOOP_PERIOD_MS[1] + 1e-6 ? Math.min(PERIODIC_SCAN_MS, Math.max(SPAN_MS, IDLE_PERIODS_READ * period)) : PERIODIC_SCAN_MS;
   const lastStart = total(m.value.slice(0, -1));
@@ -200,39 +207,39 @@ export function atSize(m: Motion, size: number): Motion {
 }
 
 /**
- * A motion as the envelope rule reads a stepped value (drawingJumps): the frames of the span plus MOVE_READ_AHEAD_MS,
- * the dot's slopes fitted on the span's frames, what the other fitted values explain over the whole read, the value's
- * drawings over the whole read, and the pops before the span's end. A step whose frame lies on a cut is skipped, as the
- * gate skips it.
+ * A motion as the gate reads a stepped value: the real drawingJumps, over a page that holds the motion's frames, with
+ * the steps a cut excuses skipped (cutAt). `drawings` are the value's, over the whole read, for a row to tell that the
+ * box never went by accident.
  */
-export function sweepRead(m: Motion): { pops: StepPop[]; drawings: Drawing[]; fit: ObjectFit } {
+export async function sweepRead(m: Motion): Promise<{ pops: StepPop[]; drawings: Drawing[] }> {
   const span = spanOfMotion(m);
-  const n = Math.floor((span + MOVE_READ_AHEAD_MS) / FRAME_MS + 1e-6) + 1;
-  const last = Math.floor(span / FRAME_MS + 1e-6);
   const loop = m.loop ?? false;
-  const sample = (t: Timed) => Array.from({ length: n }, (_, f) => timedAt(t, f * FRAME_MS, loop));
-  const gone = m.gone ? sample(m.gone).flatMap((g, f) => (g > 0.5 ? [f] : [])) : [];
-  const c: SteppedCase = {
-    drawings: holdsOf(sample(m.value)),
-    ...(m.unit ? { unit: m.unit } : {}),
-    ...(m.sizePx ? { sizePx: m.sizePx } : {}),
-    ...(m.slopes ? { slopes: m.slopes } : {}),
-    ...(m.more ? { more: m.more.map((o) => ({ holds: holdsOf(sample(o.value)), slopes: o.slopes })) } : {}),
-    ...(gone.length > 0 ? { gone } : {}),
-    ...(m.at ? { at: m.at } : {}),
-    ...(m.viewport ? { viewport: m.viewport } : {}),
+  let c: SteppedCase = { drawings: [] };
+  let frames: Frame[] = [];
+  /** The motion on the 1/60 s grid from 0 through `to` ms, as a case and its frames. */
+  const read = (to: number) => {
+    const n = Math.floor((to + 1e-9) / FRAME_MS) + 1;
+    const sample = (t: Timed) => sampled(t, n, loop);
+    const gone = m.gone ? sample(m.gone).flatMap((g, f) => (g > 0.5 ? [f] : [])) : [];
+    c = {
+      drawings: holdsOf(sample(m.value)),
+      ...(m.unit ? { unit: m.unit } : {}),
+      ...(m.sizePx ? { sizePx: m.sizePx } : {}),
+      ...(m.slopes ? { slopes: m.slopes } : {}),
+      ...(m.more ? { more: m.more.map((o) => ({ holds: holdsOf(sample(o.value)), slopes: o.slopes })) } : {}),
+      ...(gone.length > 0 ? { gone } : {}),
+      ...(m.at ? { at: m.at } : {}),
+      ...(m.viewport ? { viewport: m.viewport } : {}),
+    };
+    return (frames = seriesOf(c));
   };
-  const frames = seriesOf(c);
-  const inSpan = frames.slice(0, last + 1);
-  const fit = fitSlopes(inSpan, OBJECT, movesOf(c), false);
-  const drawings = drawingsOf(frames, VALUE, OBJECT, stillTol(series(inSpan, VALUE)), viewOf(c), false);
-  const cuts = m.cuts ?? [];
-  const skip = (f: number) => {
-    const ms = (f - 1) * FRAME_MS;
-    return cuts.some((t) => t >= ms - FRAME_MS && t <= ms + 2 * FRAME_MS);
-  };
-  const pops = stepPops(drawings, unitOf(c), fit.slopes.get(VALUE) ?? null, skip, frames.length - 1, fit.shifted, explainedBy(frames, fit, VALUE)).filter((p) => p.atFrame <= last);
-  return { pops, drawings, fit };
+  const page = { rawFrames: async (_: number, to: number) => read(to), viewport: async () => viewOf(c) } as unknown as GatePage;
+  // The object record names the values that move the box; the case is known once the page is read.
+  const moves = [VALUE, ...(m.more ?? []).map((_, k) => moreName(k))];
+  const objects = { [OBJECT]: { box: [0, 0, 0, 0] as Box, moves } };
+  const pops = await drawingJumps(page, VALUE, objects, span, m.unit ?? "px", false, (ms) => cutAt(m.cuts ?? [], ms));
+  const inSpan = series(frames.slice(0, Math.floor(span / FRAME_MS + 1e-6) + 1), VALUE);
+  return { pops, drawings: drawingsOf(frames, VALUE, OBJECT, stillTol(inSpan), viewOf(c), false) };
 }
 
 /**
@@ -311,7 +318,7 @@ const CEL_SLOPES: Record<string, Slopes> = {
  * A cel loop judged on its part `judged` (x, y, w or h): the box is [x − w/2, y − h/2, w, h], the parts that change
  * besides it move the box too, and the first pose must be square (one size).
  */
-export function celMotion(cel: Cel, judged: "x" | "y" | "w" | "h", loop = true): Motion {
+function celMotion(cel: Cel, judged: "x" | "y" | "w" | "h", loop = true): Motion {
   const p0 = cel.ds[0]![1];
   if (p0.w !== p0.h) throw new Error("celMotion needs a square first pose");
   const changes = (k: string) => cel.ds.some(([, p]) => p[k] !== p0[k]);
@@ -329,7 +336,7 @@ export function celMotion(cel: Cel, judged: "x" | "y" | "w" | "h", loop = true):
 export const byDrawing = (rate: number, ms: number, v: (t: number) => number): Timed =>
   Array.from({ length: Math.round((ms * rate) / 1000) }, (_, k): [number, number] => [1000 / rate, v(k / rate)]);
 /** A timed track from a value per 1/60 s frame, over `frames` frames. */
-export const byFrame = (frames: number, v: (f: number) => number): Timed => Array.from({ length: frames }, (_, f): [number, number] => [FRAME_MS, v(f)]);
+const byFrame = (frames: number, v: (f: number) => number): Timed => Array.from({ length: frames }, (_, f): [number, number] => [FRAME_MS, v(f)]);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The stepped sweep's cases.
@@ -339,7 +346,7 @@ export const byFrame = (frames: number, v: (f: number) => number): Timed => Arra
  * prints), any of a list of kinds where the rules allow either, or "fail" (any pop) for the sampled grid of generated
  * faults.
  */
-export type Expect = "pass" | "fail" | StepPop["kind"] | StepPop["kind"][];
+type Expect = "pass" | "fail" | StepPop["kind"] | StepPop["kind"][];
 /**
  * One sweep case: a motion named by its behaviour, and what the rule must give. A px motion runs at object sizes of
  * 12, 40 and 120 px (atSize) unless `fixed` says it already sets its size; any other runs at its own size. `offView`
@@ -503,6 +510,8 @@ export const REVIEW_FAULTS: SweepCase[] = [
 
 /** Honest cases from the stepped rule's table and the stepped pages that were judged wrongly: each must pass. */
 export const REVIEW_HONEST: SweepCase[] = [
+  // A cut excuses the steps into and out of its frame.
+  { name: "a 10-length jump 50 ms after load that a cut marks, held to the end", motion: alongX([[3 * F, 0], [1e7, 400]], 200, { cuts: [3 * F] }), expect: "pass", fixed: true },
   // Key holds with snaps and nothing slower around them: each snap is under a length, so it passes.
   { name: "key poses held 150 ms, each a 0.9-length snap from the last, in a loop", motion: celMotion(ball(40).hold(150).draw({ x: X0 + 36 }, 150).draw({ x: X0 + 72 }, 150).draw({ x: X0 + 36 }, 150).draw({ x: X0 }, 150).draw({ x: X0 - 36 }, 150).draw({ x: X0 - 72 }, 150).draw({ x: X0 - 36 }, 150), "x"), expect: "pass" },
   // A snap between two holds as fast as the creep around it is no pop.
@@ -683,10 +692,10 @@ export const PAGE_CASES: SweepCase[] = [
  * lifts pass; each planted fault fails (its kind varies with the rate). A 3-drawing move from a rest whose first
  * drawing covers 60% passes and 65% fails as a spike; a one-way slideshow of 1.5-length steps fails as a teleport.
  */
-const RATES = [4, 6, 8, 10, 12, 15, 20, 24, 30];
-const SIZES = [12, 40, 120];
+export const RATES = [4, 6, 8, 10, 12, 15, 20, 24, 30];
+export const SIZES = [12, 40, 120];
 const TIMINGS: SweepSpec["timing"][] = ["even", "mixed"];
-const CHARTS: SweepSpec["chart"][] = ["slowOut", "slowIn", "slowInOut", "even"];
+export const CHARTS: SweepSpec["chart"][] = ["slowOut", "slowIn", "slowInOut", "even"];
 const FAULTS: NonNullable<SweepSpec["fault"]>[] = ["pop60", "teleport", "nudge", "spike", "set"];
 const grid = <T>(...axes: T[][]): T[][] => axes.reduce<T[][]>((out, axis) => out.flatMap((row) => axis.map((v) => [...row, v])), [[]]);
 const specCase = (spec: SweepSpec, expect: Expect): SweepCase => ({ name: sweepSlug(spec), motion: pageMotion(sweepPage(spec)), expect, fixed: true });

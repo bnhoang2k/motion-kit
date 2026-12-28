@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -17,7 +17,6 @@ export type Runaway = { kind: "choreo" | "sim"; speed: number; tauS?: number; cl
 export function runawayPage(dir: string, r: Runaway): string {
   const out = mkdtempSync(path.join(dir, `${r.kind}-runaway-`));
   const m = { introS: 0.25, tauS: 0, clampS: 0, ...r };
-  mkdirSync(out, { recursive: true });
   const file = path.join(out, "index.html");
   writeFileSync(
     file,

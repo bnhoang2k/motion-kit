@@ -32,28 +32,28 @@ const post = (port: number, headers: Record<string, string>, body: string) =>
 const JSON_TYPE = { "content-type": "application/json" };
 
 describe("POST /api/save", () => {
-  const calmTap = { feels: { calm: { moves: { tap: { bounce: 0.05 } } } } };
+  const tapEdit = { feels: { default: { moves: { tap: { bounce: 0.05 } } } } };
 
   it("writes the overrides it is sent to motion.json", async () => {
     const { port, file } = await start();
-    const res = await post(port, JSON_TYPE, JSON.stringify({ overrides: calmTap }));
+    const res = await post(port, JSON_TYPE, JSON.stringify({ overrides: tapEdit }));
     expect(res.status).toBe(200);
-    expect(readFileSync(file, "utf8")).toBe(`${JSON.stringify(calmTap, null, 2)}\n`);
+    expect(readFileSync(file, "utf8")).toBe(`${JSON.stringify(tapEdit, null, 2)}\n`);
   });
 
   it("returns ok, the path and the overrides it wrote", async () => {
     const { port, file } = await start();
-    const out = (await (await post(port, JSON_TYPE, JSON.stringify({ overrides: calmTap }))).json()) as { ok: boolean; path: string; overrides: unknown };
-    expect(out).toEqual({ ok: true, path: file, overrides: calmTap });
+    const out = (await (await post(port, JSON_TYPE, JSON.stringify({ overrides: tapEdit }))).json()) as { ok: boolean; path: string; overrides: unknown };
+    expect(out).toEqual({ ok: true, path: file, overrides: tapEdit });
     expect(out.overrides).toEqual(JSON.parse(readFileSync(file, "utf8")));
   });
 
   it("a parent drag, then Save twice, leaves the child inherited and motion.json byte-identical", async () => {
     const { port, file } = await start();
-    const existing = { feels: { "demo-playful": { extends: "whimsical", stagger: 0.07 } } };
+    const existing = { feels: { "demo-playful": { extends: "default", stagger: 0.07 } } };
     writeFileSync(file, `${JSON.stringify(existing, null, 2)}\n`);
     const s = createLabState(existing);
-    for (const v of [0.1, 0.2, 0.3]) edit(s, "whimsical", ["moves", "tap", "bounce"], v);
+    for (const v of [0.1, 0.2, 0.3]) edit(s, "default", ["moves", "tap", "bounce"], v);
     const saveOnce = async () => {
       const res = await post(port, JSON_TYPE, JSON.stringify({ overrides: overrides(s) }));
       expect(res.status).toBe(200);
@@ -61,14 +61,14 @@ describe("POST /api/save", () => {
       return readFileSync(file, "utf8");
     };
     const first = await saveOnce();
-    expect(JSON.parse(first).feels["demo-playful"]).toEqual({ extends: "whimsical", stagger: 0.07 });
+    expect(JSON.parse(first).feels["demo-playful"]).toEqual({ extends: "default", stagger: 0.07 });
     expect(resolve(JSON.parse(first)).feels["demo-playful"]!.moves.tap.bounce).toBe(0.3);
     expect(await saveOnce()).toBe(first);
   });
 
   it("refuses overrides with the wrong shape with 400 and writes nothing", async () => {
     const { port, file } = await start();
-    for (const overrides of [{ feels: [] }, { feels: { calm: { moves: { tap: { bouce: 0.3 } } } } }, { feels: { calm: null } }]) {
+    for (const overrides of [{ feels: [] }, { feels: { default: { moves: { tap: { bouce: 0.3 } } } } }, { feels: { default: null } }]) {
       const res = await post(port, JSON_TYPE, JSON.stringify({ overrides }));
       expect(res.status).toBe(400);
       expect(existsSync(file)).toBe(false);
@@ -111,10 +111,10 @@ describe("POST /api/save", () => {
 
   it("returns 400 with problems for bad overrides and leaves motion.json as it was", async () => {
     const { port, file } = await start();
-    const before = `${JSON.stringify(calmTap, null, 2)}\n`;
+    const before = `${JSON.stringify(tapEdit, null, 2)}\n`;
     writeFileSync(file, before);
     const bodies = [
-      JSON.stringify({ overrides: { feels: { calm: { stagger: 9 } } } }),
+      JSON.stringify({ overrides: { feels: { default: { stagger: 9 } } } }),
       JSON.stringify({ overrides: { feels: { child: { extends: "nope" } } } }),
       JSON.stringify({ overrides: [] }),
       JSON.stringify({ overrides: null }),

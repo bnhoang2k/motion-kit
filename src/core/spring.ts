@@ -35,14 +35,33 @@ export function springState(visualDuration: number, bounce: number): SpringState
   };
 }
 
-/** Progress from 0 to 1 for a move that starts at rest. */
+/**
+ * Progress from 0 to 1 for a move that starts at rest: 1 - springState()(t, 1).x, position only. It works out no
+ * velocity and builds nothing per read, because fitSpring reads it thousands of times.
+ */
 export function springProgress(visualDuration: number, bounce: number): (t: number) => number {
-  const s = springState(visualDuration, bounce);
-  return (t) => 1 - s(t, 1).x;
+  const { w0, dampingRatio: z } = toPhysics(visualDuration, bounce);
+  if (z < 1) {
+    const wd = w0 * Math.sqrt(1 - z * z);
+    const sine = (z * w0) / wd;
+    return (t) => 1 - Math.exp(-z * w0 * t) * (Math.cos(wd * t) + sine * Math.sin(wd * t));
+  }
+  return (t) => 1 - Math.exp(-w0 * t) * (1 + w0 * t);
 }
 
-/** After this time the offset stays under 0.5 % of the distance, for any bounce from 0 to 0.4. */
-export const settleTime = (visualDuration: number): number => 1.8 * visualDuration;
+/** The offset a settled spring stays under, as a fraction of the distance. */
+export const SETTLE_TOLERANCE = 0.005;
+
+/**
+ * After this time the offset stays under 0.5 % of the distance, for a move that starts at rest.
+ * Up to bounce 0.4 (the UI range) it is 1.8 × visualDuration. Above it, for film feels, it comes from the
+ * decay envelope: the offset is at most e^(−ζ·ω0·t) / √(1 − ζ²), solved for 0.5 %.
+ */
+export function settleTime(visualDuration: number, bounce = 0): number {
+  if (bounce <= 0.4) return 1.8 * visualDuration;
+  const { w0, dampingRatio: z } = toPhysics(visualDuration, bounce);
+  return Math.log(1 / (SETTLE_TOLERANCE * Math.sqrt(1 - z * z))) / (z * w0);
+}
 
 /** Peak overshoot as a fraction of the distance, for a move that starts at rest. */
 export function peakOvershoot(visualDuration: number, bounce: number): number {

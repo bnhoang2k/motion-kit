@@ -88,3 +88,54 @@ export function writeCutPage(dir: string, name: string, html: string): string {
   writeFileSync(file, html);
   return file;
 }
+
+/**
+ * An idle page whose scene switches colour in one frame at each listed cut, over the top `share` of the view (all of it, or a
+ * band under the ratio test), and a card that moves over it all the while. The new scene shows in the frame after the cut's.
+ *
+ * - `card`: how the card moves, in px: `drift` a frame, and a sway of `sway` to either side every `every` frames. A card that never moves
+ *   more than 2 px in one frame is the drawn check's slow object: it is judged on a pair of frames further apart.
+ * - `fault`: "ghost" draws the card still under a box that moves; "stray" slides a square that no object reports.
+ */
+export type Scene = { cuts: number[]; card: { drift?: number; sway?: number; every?: number }; share?: number; fault?: "" | "ghost" | "stray" };
+
+/** The card's box, and the square's, at frame `i`. */
+export const CARD: [x: number, y: number, w: number, h: number] = [100, 150, 80, 60];
+export const SQUARE: [x: number, y: number, w: number, h: number] = [60, 260, 24, 24];
+/** How far the card has moved by frame `i`. The page's script holds the same line. */
+export const cardAt = ({ card: { drift = 0, sway = 0, every = 1 } }: Scene, i: number): number => drift * i + sway * Math.sin((2 * Math.PI * i) / every);
+
+export function scenePage(scene: Scene): string {
+  const { cuts, card, share = 1, fault = "" } = scene;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>scene cuts</title>
+<style>html, body { margin: 0; background: #ddd; height: 100%; overflow: hidden } div { position: fixed }</style>
+</head><body>
+<div id="scene" style="left: 0; top: 0; width: 100%; height: ${100 * share}%"></div><div id="card" style="background: #c81e1e"></div><div id="square" style="background: #1e64c8"></div>
+<script>
+const CUTS = ${JSON.stringify(cuts)}, CARD = ${JSON.stringify(CARD)}, SQUARE = ${JSON.stringify(SQUARE)}, FAULT = ${JSON.stringify(fault)};
+const { drift, sway, every } = ${JSON.stringify({ drift: 0, sway: 0, every: 1, ...card })};
+const $ = (id) => document.getElementById(id);
+const place = (el, [x, y, w, h], dx) => { el.style.left = x + dx + "px"; el.style.top = y + "px"; el.style.width = w + "px"; el.style.height = h + "px"; };
+let i = 0;
+const x = () => drift * i + sway * Math.sin((2 * Math.PI * i) / every);
+function draw() {
+  $("scene").style.background = CUTS.filter((f) => f < i).length % 2 ? "#14143c" : "#faf0dc";
+  place($("card"), CARD, FAULT === "ghost" ? 0 : x());
+  place($("square"), SQUARE, FAULT === "stray" ? 2 * i : 0);
+}
+window.__seek = (ms) => { i = Math.round((ms * 60) / 1000); draw(); };
+window.__state = () => ({ values: { x: x() }, events: {}, units: { x: "px" }, objects: { card: { box: [CARD[0] + x(), ...CARD.slice(1)], moves: ["x"] } } });
+draw();
+</script></body></html>
+`;
+}
+
+/** The slow cards the cut rows run: two drifts, and a sway whose fastest frames are the cut's when the cut falls on a multiple of 60. */
+export const SLOW_CARDS: Scene["card"][] = [{ drift: 0.12 }, { drift: 0.9 }, { sway: 4, every: 120 }];
+/** A cut inside the stretch both drifts are judged on, one inside the slower drift's, one where the sway is fastest, and two that no card's stretch meets. */
+export const SCENE_CUTS: number[][] = [[2], [10], [60], [90, 150]];
+/** Tickers of 12 to 30 cuts, 12 to 5 frames apart, under a card that sways up to 2.8 px a frame. The gate gives a pair of its own to 16 cuts at most. */
+export const TICKERS: Scene[] = ([[12, 12], [16, 10], [20, 8], [24, 7], [30, 5]] as const).map(([count, apart]) => ({ cuts: Array.from({ length: count }, (_, k) => 6 + k * apart), card: { sway: 40, every: 90 } }));
+/** A ticker's name: its list of cuts is long. */
+export const tickerName = ({ cuts }: Scene): string => `${cuts.length} cuts, ${cuts[1]! - cuts[0]!} frames apart`;

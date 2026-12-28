@@ -49,6 +49,12 @@ describe("spring", () => {
     expect(() => toPhysics(0.3, -0.1)).toThrow(RangeError);
   });
 
+  it.each([0, -0.3, Number.NaN, Number.POSITIVE_INFINITY])("rejects a visualDuration of %s", (vd) => {
+    expect(() => toPhysics(vd, 0.3)).toThrow(RangeError);
+    expect(() => springState(vd, 0.3)).toThrow(`visualDuration must be a finite number above 0, got ${vd}`);
+    expect(() => springProgress(vd, 0.3)).toThrow(RangeError);
+  });
+
   it("reports velocity as the derivative of position", () => {
     const s = springState(0.3, 0.3);
     const h = 1e-6;
@@ -62,6 +68,26 @@ describe("spring", () => {
     for (const b of [0, 0.15, 0.3, 0.4]) {
       expect(Math.abs(1 - springProgress(0.3, b)(settleTime(0.3)))).toBeLessThan(0.005);
     }
+  });
+
+  it("stays within 0.5% after settleTime, for UI and film bounce up to 0.8", () => {
+    for (const vd of [0.1, 0.35, 0.4, 1.5]) {
+      for (const b of [0, 0.2, 0.4, 0.45, 0.55, 0.6, 0.7, 0.8]) {
+        const p = springProgress(vd, b);
+        const end = settleTime(vd, b);
+        let worst = 0;
+        // Every later time, not only the instant: an oscillation can come back above the line.
+        for (let t = end; t <= end + 6 * vd; t += vd / 200) worst = Math.max(worst, Math.abs(1 - p(t)));
+        expect(worst, `vd ${vd} bounce ${b}`).toBeLessThan(0.005);
+      }
+    }
+  });
+
+  it("keeps the UI settle time for bounce up to 0.4, and grows it with film bounce", () => {
+    for (const b of [0, 0.2, 0.4]) expect(settleTime(0.3, b)).toBe(settleTime(0.3));
+    expect(settleTime(0.4, 0.6)).toBeGreaterThan(settleTime(0.4, 0.5));
+    expect(settleTime(0.4, 0.8)).toBeGreaterThan(settleTime(0.4, 0.6));
+    expect(settleTime(0.4, 0.6)).toBeGreaterThan(1.8 * 0.4);
   });
 
   it("predicts peak overshoot", () => {

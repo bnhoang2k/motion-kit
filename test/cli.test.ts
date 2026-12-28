@@ -24,14 +24,14 @@ describe("motion-kit CLI", () => {
   it("resolve with no motion.json prints the defaults", () => {
     const t = io();
     expect(run(["resolve"], t.api)).toBe(0);
-    expect(JSON.parse(t.out.join(""))).toHaveProperty("feels.calm");
+    expect(JSON.parse(t.out.join(""))).toHaveProperty("feels.default");
     expect(t.err.join("")).toMatch("No /proj/motion.json; using the defaults.");
   });
 
   it("resolve --out writes the merged config", () => {
-    const t = io({ "/proj/motion.json": JSON.stringify({ use: { sidebar: "calm" } }) });
+    const t = io({ "/proj/motion.json": JSON.stringify({ use: { sidebar: "default" } }) });
     expect(run(["resolve", "--out", "motion.resolved.json"], t.api)).toBe(0);
-    expect(JSON.parse(t.written["/proj/motion.resolved.json"] as string).use).toEqual({ sidebar: "calm" });
+    expect(JSON.parse(t.written["/proj/motion.resolved.json"] as string).use).toEqual({ sidebar: "default" });
   });
 
   it("names the file when JSON is broken", () => {
@@ -47,9 +47,9 @@ describe("motion-kit CLI", () => {
   });
 
   it("lists every problem and exits 1 when invalid", () => {
-    const t = io({ "/proj/motion.json": JSON.stringify({ feels: { calm: { moves: { tap: { bounce: 0.9 } } } } }) });
+    const t = io({ "/proj/motion.json": JSON.stringify({ feels: { default: { moves: { tap: { bounce: 0.9 } } } } }) });
     expect(run(["validate"], t.api)).toBe(1);
-    expect(t.err.join("")).toMatch("feels.calm.moves.tap.bounce: must be a number from 0 to 0.4, got 0.9");
+    expect(t.err.join("")).toMatch("feels.default.moves.tap.bounce: must be a number from 0 to 0.4, got 0.9");
   });
 
   it("prints usage for an unknown command", () => {
@@ -81,9 +81,9 @@ describe("motion-kit CLI", () => {
   });
 
   it("reports a misspelled key in the file, exit 1", () => {
-    const t = io({ "/proj/motion.json": JSON.stringify({ feels: { calm: { stager: 0.1 } } }) });
+    const t = io({ "/proj/motion.json": JSON.stringify({ feels: { default: { stager: 0.1 } } }) });
     expect(run(["validate"], t.api)).toBe(1);
-    expect(t.err.join("")).toMatch("feels.calm.stager: unknown key");
+    expect(t.err.join("")).toMatch("feels.default.stager: unknown key");
   });
 
   describe("v2 knobs", () => {
@@ -196,11 +196,11 @@ describe("motion-kit CLI", () => {
       expect(t.out.join("")).toBe("");
     });
 
-    it("prints the distance lines, then the verdict, and exits by the verdict", async () => {
+    it("prints the notes, the distance lines, then the verdict, and exits by the verdict", async () => {
       const t = io({ "/proj/page.html": PAGE });
-      const gate = async () => ({ status: "failed" as const, failures: ["reverses: p stays"], distances: ["idle.period 6.0 s, 50% above base 4.0 s"] });
+      const gate = async () => ({ status: "failed" as const, failures: ["reverses: p stays"], distances: ["idle.period 6.0 s, 50% above base 4.0 s"], notes: ["note: seen once"] });
       expect(await run(["gate", "page.html"], t.api, { playwrightOrNull: opens, kindGate: gate })).toBe(1);
-      expect(t.out.join("")).toBe("idle.period 6.0 s, 50% above base 4.0 s\nfailed: 1\n");
+      expect(t.out.join("")).toBe("note: seen once\nidle.period 6.0 s, 50% above base 4.0 s\nfailed: 1\n");
       expect(t.err.join("")).toBe("reverses: p stays\n");
     });
 

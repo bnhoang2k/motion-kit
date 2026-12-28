@@ -5,8 +5,10 @@ import { tx } from "../src/core/tx.ts";
 import type { MotionConfig } from "../src/core/types.ts";
 import { browserScheduler, tween, type Scheduler, type Tween } from "../src/three/index.ts";
 
-/** `feel` is the selected lane. A lane with no engine numbers (a preview-only candidate) plays a saved lane, and the rows say so. */
+/** `feel` is the selected lane. */
 interface Opts { cfg: MotionConfig; feel: () => string; reduced: () => boolean }
+
+const CLIP_NOTE = "baked from defaults";
 
 /** Adds one engine row. Returns its note, so the caller can update it. */
 function row(root: HTMLElement, name: string, note: string, el: HTMLElement): HTMLElement {
@@ -57,10 +59,10 @@ export function mountEngines(root: HTMLElement, opts: Opts): { play(byTouch: boo
   const dot = Object.assign(document.createElement("div"), { className: "piece" });
   Object.assign(dot.style, { left: "16px", top: "32px", width: "32px", height: "32px" });
   domStage.append(dot);
-  const domNote = row(root, "Motion", "DOM", domStage);
+  row(root, "Motion", "DOM", domStage);
 
   const threeCanvas = document.createElement("canvas");
-  const threeNote = row(root, "three.js", "tween()", threeCanvas);
+  row(root, "three.js", "tween()", threeCanvas);
   const three = scene(threeCanvas);
   three.box.position.x = -1;
   three.draw();
@@ -69,8 +71,7 @@ export function mountEngines(root: HTMLElement, opts: Opts): { play(byTouch: boo
   const sched: Scheduler = { ...browserScheduler(), reduced: () => opts.reduced() };
 
   const clipCanvas = document.createElement("canvas");
-  const clipNote = row(root, "Blender", "baked from defaults", clipCanvas);
-  const notes = { dom: "DOM", three: "tween()", clip: "baked from defaults" };
+  const clipNote = row(root, "Blender", CLIP_NOTE, clipCanvas);
   const clip = scene(clipCanvas);
   clip.box.position.x = -1;
   clip.draw();
@@ -98,12 +99,8 @@ export function mountEngines(root: HTMLElement, opts: Opts): { play(byTouch: boo
 
   return {
     play(byTouch) {
-      const asked = opts.feel();
-      const feel = Object.hasOwn(opts.cfg.feels, asked) ? asked : Object.hasOwn(opts.cfg.feels, "sleek") ? "sleek" : Object.keys(opts.cfg.feels)[0]!;
-      const suffix = feel === asked ? "" : " · no engine numbers for this lane, plays a saved one";
-      domNote.textContent = notes.dom + suffix;
-      threeNote.textContent = notes.three + suffix;
-      clipNote.textContent = notes.clip + suffix;
+      const feel = opts.feel();
+      clipNote.textContent = CLIP_NOTE;
       const mine = ++seq;
       cancelAnimationFrame(clipFrame); // the old step loop must not write after this tap
       const s = tx(opts.cfg, feel, "move", { byTouch });
@@ -123,7 +120,7 @@ export function mountEngines(root: HTMLElement, opts: Opts): { play(byTouch: boo
       void loadClip(feel, byTouch).then((c) => {
         if (mine !== seq) return; // a newer tap owns the clip now
         if (!c) {
-          clipNote.textContent = "No sample for these numbers" + suffix;
+          clipNote.textContent = "No sample for these numbers";
           return;
         }
         mixer.stopAllAction();

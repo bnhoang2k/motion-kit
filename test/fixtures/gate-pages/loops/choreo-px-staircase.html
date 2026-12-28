@@ -12,6 +12,6 @@ const MOTION = { travelPx: 200, slideS: 0.4, staggerS: 0.12, ...{ stepPx: 20, st
 const UNITS = { y: "px" };
 function valuesAfter(d) { if (d === null) return { y: 0 }; const M = MOTION; const k = Math.floor(d / M.everyS), r = Math.min(1, (d - k * M.everyS) / M.stepS); return { y: M.stepPx * (k + 1 - (1 - r) ** 3) }; }
 </script>
-<script src="beats.js"></script>
+<script src="../kinds/loop-load.js"></script>
 </body>
 </html>

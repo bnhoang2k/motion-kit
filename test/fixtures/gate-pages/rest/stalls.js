@@ -5,6 +5,9 @@
 // MOTION.creep: { n, unit, rate, at, accel } (a value that moves at rate/s, plus accel/s per s, forever from `at` s after the cause).
 // MOTION.stop: "rest" | "never" | "late" | "first" (stop when pieces[0] is done) | "flight" (stop when no piece is mid-move).
 // MOTION.late: s past the end for "late". MOTION.pause: true pauses off screen. MOTION.resume: "ok" | "once" | "none".
+// MOTION.onReturn: { n, unit, rate } or { n, unit, amp, period }, with an optional forS: a value at rest until the live page first comes
+// back on screen, which then runs on at rate/s or swings by amp each period, for ever or for forS seconds. ?seek never moves it.
+// Or { n, unit, to, forS }: it eases to `to` in 0.3 s, holds there and eases back in 0.3 s, all in forS seconds.
 // MOTION.pauseOn: "both" | "vis" | "io". MOTION.liveFurther: the share each live move goes past (or, negative, short of) its ?seek end.
 const seekMode = new URLSearchParams(location.search).has("seek");
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -14,7 +17,7 @@ const loops = MOTION.loops || [];
 const easeOut = (p) => 1 - (1 - p) ** 3;
 const hand = { presses: 0, down: false, x: 0, y: 0 };
 let S;
-function reset() { S = { sp: 0, sy: 0, frozenU: null, t: 0, cause: null, down: false, presses: 0, x0: 0, dx: 0, rel: null, dvx: 0, lastDx: 0 }; }
+function reset() { S = { sp: 0, sy: 0, frozenU: null, backAt: null, t: 0, cause: null, down: false, presses: 0, x0: 0, dx: 0, rel: null, dvx: 0, lastDx: 0 }; }
 const seqEnd = () => Math.max(0, ...pieces.map((p) => p.at + p.dur));
 function pieceAt(p, u) {
   if (u === null) return p.from;
@@ -31,6 +34,12 @@ function loopAt(l) {
   const base = l.from === "load" ? S.t : S.cause === null ? null : S.t - S.cause;
   if (reduced || base === null || base < l.at) return 0;
   return (l.amp * (1 - Math.cos((2 * Math.PI * (base - l.at)) / l.period))) / 2;
+}
+function returnAt(r) {
+  if (S.backAt === null || S.t - S.backAt >= (r.forS ?? Infinity)) return 0;
+  const d = S.t - S.backAt;
+  if (r.to) return (r.to * (1 - Math.cos(Math.PI * Math.min(1, d / 0.3, (r.forS - d) / 0.3)))) / 2;
+  return r.period ? (r.amp * (1 - Math.cos((2 * Math.PI * d) / r.period))) / 2 : r.rate * d;
 }
 const u = () => (S.cause === null ? null : S.frozenU !== null ? S.frozenU : S.t - S.cause);
 function sampleAt(ms) {
@@ -87,10 +96,11 @@ const values = () => {
   if (KIND === "scroll") out.p = S.sp;
   for (const p of pieces) out[p.n] = pieceAt(p, u());
   for (const l of loops) out[l.n] = loopAt(l);
+  if (MOTION.onReturn) out[MOTION.onReturn.n] = returnAt(MOTION.onReturn);
   if (MOTION.creep) { const c = MOTION.creep, d = u() === null || reduced ? 0 : Math.max(0, u() - c.at); out[c.n] = (c.base || 0) + d * c.rate + 0.5 * (c.accel || 0) * d * d; }
   return out;
 };
-const units = { x: "px", p: "px", ...Object.fromEntries([...pieces, ...loops, ...(MOTION.creep ? [MOTION.creep] : [])].map((p) => [p.n, p.unit])) };
+const units = { x: "px", p: "px", ...Object.fromEntries([...pieces, ...loops, ...(MOTION.creep ? [MOTION.creep] : []), ...(MOTION.onReturn ? [MOTION.onReturn] : [])].map((p) => [p.n, p.unit])) };
 function draw() {
   const v = values();
   for (const [n, val] of Object.entries(v)) {
@@ -150,6 +160,7 @@ if (!seekMode) {
     if (hd === hidden) return;
     hidden = hd;
     if (hd) { if (lateIgnore()) return; if (raf) cancelAnimationFrame(raf); raf = 0; last = null; return; }
+    if (S.backAt === null) S.backAt = S.t;
     if (MOTION.resume === "ok") wake();
     else if (MOTION.resume === "once") { let k = MOTION.resumeFrames || 1; const f = () => { if (--k > 0) requestAnimationFrame(f); }; requestAnimationFrame(f); }
     else if (MOTION.resume === "loop-only") { if (S.cause !== null && S.frozenU === null) S.frozenU = S.t - S.cause; wake(); }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const PAGES = path.resolve(import.meta.dirname, "../fixtures/gate-pages/kinds");
@@ -25,17 +25,16 @@ const SLOTS: Record<keyof Tween, RegExp> = {
  * (sim.js: "tween-pop", "tween-away", "tween-throw", or any of its others), `tweens` as the bar's trace.json names
  * them (none: the tween unnamed). Returns its index.html.
  */
-export function tweenPage(dir: string, tween: Tween = {}, fault = "", tweens: string[] = [], base = "sim-tween.html"): string {
+export function tweenPage(dir: string, tween: Tween = {}, fault = "", tweens: string[] = []): string {
   const out = mkdtempSync(path.join(dir, "sim-tween-"));
   const slug = path.basename(out);
   let js = readFileSync(path.join(PAGES, "sim.js"), "utf8");
   for (const [k, v] of Object.entries(tween)) js = js.replace(SLOTS[k as keyof Tween], `$1${JSON.stringify(v)}$2`);
   writeFileSync(path.join(out, "sim.js"), js);
   const set = `window.FAULT = ${JSON.stringify(fault)}; window.VARIANT = "";`;
-  const html = readFileSync(path.join(PAGES, base), "utf8")
+  const html = readFileSync(path.join(PAGES, "sim-tween.html"), "utf8")
     .replace(/<script>window\.FAULT = [^<]*<\/script>/, `<script>${set}</script>`)
     .replace(/<meta name="motion-kit-kind" content="sim">/, `<meta name="motion-kit-bar" content="${slug}">`);
-  mkdirSync(out, { recursive: true });
   writeFileSync(path.join(out, "index.html"), html);
   writeFileSync(path.join(out, "bar.json"), JSON.stringify({ slug, kinds: ["sim"] }));
   writeFileSync(path.join(out, "trace.json"), JSON.stringify(tweens.length === 0 ? {} : { tweens }));

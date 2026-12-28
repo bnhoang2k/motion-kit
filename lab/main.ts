@@ -1,6 +1,5 @@
-import { MOVES, flatTx, staggerOf, tx, type Feel, type MotionConfig, type MoveName, type Overrides } from "../src/core/index.ts";
+import { MOVES, flatTx, staggerOf, tx, type MotionConfig, type MoveName, type Overrides } from "../src/core/index.ts";
 import { adopt, config, createLabState, edit, overrides, type LabState } from "../src/lab-server/state.ts";
-import { CANDIDATES } from "./candidates.ts";
 import { mountEditor } from "./editor.ts";
 import { mountEngines } from "./engines.ts";
 import { genericMoments } from "./moments/generic.ts";
@@ -47,17 +46,10 @@ const players = new Map<string, { play(ctx: MomentContext): void }>();
 
 $("project").textContent = project.name;
 
-const allFeels = (): [string, Feel, boolean][] => [
-  ...Object.entries(cfg.feels).map(([n, f]) => [n, f, true] as [string, Feel, boolean]),
-  ...Object.entries(CANDIDATES)
-    .filter(([n]) => !Object.hasOwn(cfg.feels, n))
-    .map(([n, f]) => [n, f, false] as [string, Feel, boolean]),
-];
-
-/** The config with the Lab-only candidates added, so tx() can find them. `use` is dropped so a feel name is never read as a surface. */
+/** The config as the lanes read it. `use` is dropped so a feel name is never read as a surface. */
 function labCfg(): MotionConfig {
   const { use: _use, ...rest } = cfg;
-  return { ...rest, feels: { ...CANDIDATES, ...cfg.feels } };
+  return rest;
 }
 
 /** Copies `src` into `dst` field by field, so objects the editor and lanes hold stay the live ones. */
@@ -66,6 +58,8 @@ function syncInto(dst: MotionConfig, src: MotionConfig): void {
   for (const [name, f] of Object.entries(src.feels)) {
     const d = Object.hasOwn(dst.feels, name) ? dst.feels[name]! : (dst.feels[name] = structuredClone(f));
     d.describe = f.describe;
+    if (f.medium === undefined) delete d.medium;
+    else d.medium = f.medium;
     d.stagger = f.stagger;
     for (const mv of MOVES) {
       for (const k of ["visualDuration", "bounce", "reduced"] as const) (d.moves[mv] as unknown as Record<string, unknown>)[k] = f.moves[mv][k];
@@ -81,19 +75,17 @@ function refresh(): void {
   syncInto(cfg, config(state));
 }
 
-function ctxFor(name: string, _feel: Feel, byTouch: boolean): MomentContext {
+function ctxFor(name: string, byTouch: boolean): MomentContext {
   const c = labCfg();
   const spec = tx(c, name, move, { byTouch });
   const reducedOn = ($("reduced") as HTMLInputElement).checked;
-  const candidateFade = Object.hasOwn(CANDIDATES, name) && !Object.hasOwn(cfg.feels, name);
   return {
     spring: { visualDuration: spec.visualDuration, bounce: spec.bounce },
     flat: flatTx(c, name, move),
     amount: spec.amount ?? 1,
     stagger: staggerOf(c, name),
     reduced: reducedOn ? spec.reduced : false,
-    reducedFade: candidateFade && !reducedOn ? spec.visualDuration : cfg.reducedFade,
-    fadeTravel: candidateFade && !reducedOn,
+    reducedFade: cfg.reducedFade,
   };
 }
 
@@ -119,7 +111,7 @@ function renderLanes(): void {
   players.clear();
   laneLabels.clear();
   $("lanes").replaceChildren(
-    ...allFeels().map(([name, feel, editable]) => {
+    ...Object.entries(cfg.feels).map(([name, feel]) => {
       const lane = document.createElement("div");
       lane.className = "lane";
       lane.dataset.selected = String(name === selected);
@@ -130,7 +122,7 @@ function renderLanes(): void {
       const paintLabel = () => {
         const mv = feel.moves[move];
         const text = `${mv.visualDuration.toFixed(2)} s`;
-        const detail = `bounce ${mv.bounce.toFixed(2)}${editable ? "" : " · preview only"}`;
+        const detail = `bounce ${mv.bounce.toFixed(2)}`;
         label.replaceChildren(text, small);
         small.textContent = detail;
         lane.setAttribute("aria-label", `${move}: ${text}, ${detail}`);
@@ -147,7 +139,7 @@ function renderLanes(): void {
           lane.parentElement?.querySelectorAll(".lane").forEach((l) => ((l as HTMLElement).dataset.selected = String(l === lane)));
           renderEditor();
         }
-        player.play(ctxFor(name, feel, true));
+        player.play(ctxFor(name, true));
         if (move === "move") engines.play(true);
       });
       lane.append(label, stage);
@@ -157,20 +149,20 @@ function renderLanes(): void {
 }
 
 function renderEditor(): void {
-  const entry = allFeels().find(([n]) => n === selected)!;
+  const feelName = selected;
   mountEditor(
     $("editor"),
-    { feelName: entry[0], feel: entry[1], move, editable: entry[2], motionPath: project.motionPath },
+    { feelName, feel: cfg.feels[feelName]!, move, motionPath: project.motionPath },
     (path, value) => {
       try {
-        edit(state, entry[0], path, value);
+        edit(state, feelName, path, value);
       } catch (e) {
         // The edit was refused and nothing changed; the editor redraws the old value.
         status((e as Error).message, true);
         return;
       }
       refresh();
-      laneLabels.get(entry[0])?.();
+      laneLabels.get(feelName)?.();
       dirty = true;
       status("Unsaved changes.");
     },
@@ -187,7 +179,7 @@ function render(): void {
 }
 
 $("server").addEventListener("click", () => {
-  for (const [name, feel] of allFeels()) players.get(name)?.play(ctxFor(name, feel, false));
+  for (const name of Object.keys(cfg.feels)) players.get(name)?.play(ctxFor(name, false));
   engines.play(false);
 });
 

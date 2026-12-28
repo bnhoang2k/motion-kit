@@ -1,6 +1,7 @@
-import { causesOf, type Cause } from "../../src/gate/causes.ts";
+import type { Cause } from "../../src/gate/causes.ts";
 import type { Frame } from "../../src/gate/harness.ts";
-import { forLoops, loopsIn, rangeOf, rolesOf, round, series, spanOf, stillEps, unitFloor, valueNames, REST_FRAMES, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
+import { median } from "../../src/gate/numbers.ts";
+import { causesIn, forLoops, heldFrames, loopsOf, motionFor, rangeOf, REST_FRAMES, round, series, spanOf, stillEps, unitFloor, valueNames, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
 import { rules as idleRules } from "../idle/gate.ts";
 
 /**
@@ -12,11 +13,11 @@ import { rules as idleRules } from "../idle/gate.ts";
  */
 
 /** Every value that is not a loop holds still this long after its cause stops, at the latest. */
-export const REST_WITHIN_MS = 4000;
+const REST_WITHIN_MS = 4000;
 /** A flight's first frames are its launch, and the steady-pull check skips them. */
-export const LAUNCH_FRAMES = 2;
+const LAUNCH_FRAMES = 2;
 /** In a flight, one frame's rise in speed may be at most this many times the flight's median change in speed, plus the unit floor. */
-export const PULL_MULTIPLE = 4;
+const PULL_MULTIPLE = 4;
 
 /** What the rules judge for one cause: the frames from its stop to the next cause's start, or the end. */
 function judged(frames: Frame[], causes: Cause[], k: number): Frame[] {
@@ -25,12 +26,16 @@ function judged(frames: Frame[], causes: Cause[], k: number): Frame[] {
   return frames.filter((f) => f.ms >= from - 1e-6 && f.ms <= to + 1e-6);
 }
 
-const floorOf = (units: Record<string, string>, n: string, range: number) => unitFloor(units[n], range);
-
-const median = (xs: number[]) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length === 0 ? 0 : s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2;
-};
+/**
+ * A stepped body's frames, one for each drawing, from its raw frames: every n-th from the first that changes, where n is how
+ * long its drawings hold. Its speed is then how far it goes from drawing to drawing, as a smooth body's is from frame to frame.
+ */
+function byDrawing(raw: Frame[], n: string, eps: number): Frame[] {
+  const v = series(raw, n);
+  const first = v.findIndex((x, i) => i > 0 && Math.abs(x - v[i - 1]!) > eps);
+  const hold = Math.max(1, Math.round(heldFrames(v) ?? 1));
+  return first < 0 ? raw : raw.filter((_, i) => (i - first) % hold === 0);
+}
 
 /** The problems of one body over one cause's judged frames, or null when it never moves there. */
 function bodyProblems(fs: Frame[], n: string, eps: number, floor: number): string[] | null {
@@ -39,7 +44,6 @@ function bodyProblems(fs: Frame[], n: string, eps: number, floor: number): strin
   const moving = (i: number) => Number.isFinite(step(i)) && Math.abs(step(i)) > eps;
   if (!v.some((_, i) => i + 1 < v.length && moving(i))) return null;
   const out: string[] = [];
-  const rest = v[v.length - 1]!;
   // Flights: runs of moving steps one way. A flight ends at a turn, or where the body holds still.
   type Flight = { from: number; to: number; dir: number };
   const flights: Flight[] = [];
@@ -95,17 +99,20 @@ const energyFalls: KindRule = {
   async check(page, ctx) {
     const frames = await page.frames(0, spanOf(ctx));
     const { units } = await page.state();
-    const roles = await rolesOf(page, ctx);
+    const motion = await motionFor(page, ctx);
     // A value a bar's trace.json names in `tweens` is a control's keyframe tween, not a body: the `tweens` rule guards it.
     const tweens = new Set(ctx.tweens ?? []);
-    const bodies = valueNames(frames).filter((n) => roles.get(n) === "position" && !tweens.has(n));
-    const causes = ctx.causes ?? causesOf(ctx.input);
+    const bodies = valueNames(frames).filter((n) => motion.get(n)?.role === "position" && !tweens.has(n));
+    const stepped = new Set(ctx.stepped ?? []);
+    const raw = bodies.some((n) => stepped.has(n)) ? await page.rawFrames(0, spanOf(ctx)) : [];
+    const causes = causesIn(ctx);
     const out: string[] = [];
     let moved = false;
     for (const n of bodies) {
       const range = rangeOf(series(frames, n));
       for (let k = 0; k < causes.length; k++) {
-        const problems = bodyProblems(judged(frames, causes, k), n, stillEps(range), floorOf(units, n, range));
+        const fs = stepped.has(n) ? byDrawing(judged(raw, causes, k), n, stillEps(range)) : judged(frames, causes, k);
+        const problems = bodyProblems(fs, n, stillEps(range), unitFloor(units[n], range));
         if (problems === null) continue;
         moved = true;
         if (problems.length > 0) {
@@ -123,8 +130,8 @@ const restsInTime: KindRule = {
   name: "restsInTime",
   async check(page, ctx: RuleContext) {
     const frames = await page.frames(0, spanOf(ctx));
-    const loops = loopsIn(await rolesOf(page, ctx));
-    const causes = ctx.causes ?? causesOf(ctx.input);
+    const loops = await loopsOf(page, ctx);
+    const causes = causesIn(ctx);
     const out: string[] = [];
     for (const n of valueNames(frames).filter((x) => !loops.has(x))) {
       const eps = stillEps(rangeOf(series(frames, n)));

@@ -1,6 +1,27 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { spring } from "motion";
 import { fitSpring, type Sample } from "../src/core/fit.ts";
+
+/** The fit's curve reads while `on`. A limit on work holds on a busy machine, where a limit on the clock does not. */
+const reads = vi.hoisted(() => ({ on: false, n: 0 }));
+vi.mock("../src/core/spring.ts", async (load) => {
+  const real = await load<typeof import("../src/core/spring.ts")>();
+  return {
+    ...real,
+    springProgress: (vd: number, b: number) => {
+      const f = real.springProgress(vd, b);
+      return reads.on ? (t: number) => (reads.n++, f(t)) : f;
+    },
+  };
+});
+
+function countReads(s: Sample[]): { fit: ReturnType<typeof fitSpring>; reads: number } {
+  reads.on = true;
+  reads.n = 0;
+  const fit = fitSpring(s);
+  reads.on = false;
+  return { fit, reads: reads.n };
+}
 
 interface RecordOpts {
   /** Still frames before the move. */
@@ -54,6 +75,36 @@ describe("fitSpring", () => {
     expect(Math.abs(f.visualDuration - vd) / vd).toBeLessThanOrEqual(0.1);
   });
 
+  it("never says ok with a wrong bounce for a spring past the bounce it searches", () => {
+    const wrong: string[] = [];
+    // To the fit, fps x duration sets the problem, so there is one pair for each length: 4.5 to 120 frames.
+    const lengths = [[30, 0.15], [30, 0.3], [30, 0.5], [30, 1], [60, 0.3], [60, 1], [120, 0.3], [120, 1]] as const;
+    for (const [fps, vd] of lengths) for (const b of [0.62, 0.66, 0.68, 0.8]) {
+      const f = fitSpring(record(vd, b, { fps, idle: 10 }));
+      if (f.ok && (Math.abs(f.bounce - b) > 0.05 || Math.abs(f.visualDuration - vd) / vd > 0.1)) wrong.push(`${fps} fps, ${vd} s, bounce ${b.toFixed(2)}: ${f.bounce}`);
+    }
+    expect(wrong).toEqual([]);
+    // All of those are refused today, so a fit that refuses everything would pass the loop. The control: a bounce inside
+    // the search is accepted at every length.
+    const okCount = lengths.filter(([fps, vd]) => fitSpring(record(vd, 0.55, { fps, idle: 10 })).ok).length;
+    expect(okCount).toBe(lengths.length);
+  }, 30_000);
+
+  it.each([2.5, 2.9])("accepts a clean %s s spring, near the longest it searches", (vd) => {
+    const f = fitSpring(record(vd, 0.3, { fps: 30 }));
+    expect(f.ok).toBe(true);
+    within(f, vd, 0.3);
+  });
+
+  it.each([
+    // fps, vd, bounce. Without the check, each is ok:true with visualDuration at the end of the search.
+    [30, 3, 0],
+    [30, 3.5, 0.3],
+    [240, 0.035, 0],
+  ])("never says ok for a visualDuration at the end of its search (%s fps, vd %s, bounce %s)", (fps, vd, b) => {
+    expect(fitSpring(record(vd, b, { fps }))).toMatchObject({ ok: false, reason: "poor-fit" });
+  });
+
   it("ignores still frames before the move starts", () => {
     const f = fitSpring(record(0.35, 0.25, { idle: 20 }));
     expect(Math.abs(f.bounce - 0.25)).toBeLessThanOrEqual(0.05);
@@ -99,13 +150,20 @@ describe("fitSpring", () => {
     within(f, 0.35, 0.25);
   });
 
-  it("recovers at 120 fps over 3 s in under 250 ms", () => {
-    const s = record(1.5, 0.3, { fps: 120, idle: 10, noise: 0.5, phase: 0.4 });
-    const t0 = performance.now();
-    const f = fitSpring(s);
-    const ms = performance.now() - t0;
-    within(f, 1.5, 0.3);
-    expect(ms).toBeLessThan(250);
+  it("recovers at 120 fps over 3 s in under 700,000 curve reads", () => {
+    // About 450,000 today. The coarse grid steps along an evenly timed recording; calling the curve there too costs 1.6 million.
+    const { fit, reads } = countReads(record(1.5, 0.3, { fps: 120, idle: 10, noise: 0.5, phase: 0.4 }));
+    within(fit, 1.5, 0.3);
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThan(700_000);
+  });
+
+  it("does not keep pushing against the bounce limit", () => {
+    // About 84,000 curve reads today, and 330,000 when a step may push a parameter past its limit.
+    const { fit, reads } = countReads(record(0.5, 0.66, { fps: 60, idle: 10 }));
+    expect(fit).toMatchObject({ ok: false, reason: "poor-fit" });
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThan(150_000);
   });
 
   it("does not report ok for a recording that stops before the element is at rest", () => {
@@ -143,16 +201,20 @@ describe("fitSpring", () => {
   });
 
   it("is never ok:true outside the bar on clean recordings, at any start phase", () => {
+    let okCount = 0;
     for (const fps of [30, 60]) {
       for (const vd of [0.05, 0.07, 0.09, 0.12, 0.2]) {
         for (const b of [0, 0.15, 0.3, 0.4]) {
           for (const phase of [0, 0.5]) {
             const f = fitSpring(record(vd, b, { fps, idle: 5, phase }));
-            if (f.ok) within(f, vd, b);
+            if (!f.ok) continue;
+            within(f, vd, b);
+            okCount++;
           }
         }
       }
     }
+    expect(okCount).toBe(64);
   });
 
   it.each([4, -4, 8, -8])("is not fooled by a %s px glitch on the last sample", (glitch) => {
@@ -171,14 +233,19 @@ describe("fitSpring", () => {
   });
 
   it("is never ok:true outside the bar for noisy 2-frame springs with no idle frames", () => {
+    let okCount = 0;
     for (const noise of [0.5, 1]) {
       for (const phase of [0, 0.25, 0.5, 0.75]) {
         for (const b of [0, 0.1, 0.2, 0.3]) {
           const f = fitSpring(record(0.06, b, { fps: 30, idle: 0, noise, phase }));
           if (f.ok) within(f, 0.06, b);
+          // All of the 2-frame ones are refused today, so a fit that refuses everything would pass the line above.
+          // The control: the same recordings of a longer spring are accepted.
+          if (fitSpring(record(0.35, b, { fps: 30, idle: 0, noise, phase })).ok) okCount++;
         }
       }
     }
+    expect(okCount).toBe(32);
   });
 
   it.each([

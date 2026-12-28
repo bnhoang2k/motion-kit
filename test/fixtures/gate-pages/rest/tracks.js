@@ -2,7 +2,9 @@
 //   kind: "live" | "choreo" | "sim" | "scroll"
 //   tracks: [[name, unit, [[startS, durS, from, to, ease], ...]], ...]  timed from the cause
 //           (live: the release; choreo/sim: the first press; scroll: the first scroll change)
-//   loop: null or { name, unit, base, amp, periodS, from: "load" | "cause", startS }
+//   loop: null or { name, unit, base, amp, periodS, from: "load" | "cause", startS, add }; with add, the loop rides on the value
+//         of that name (x or y on a live page) instead of replacing it
+//   deaf: true makes a live page ignore the hand under reduced motion; xOnly: true makes the dot follow the hand's x alone
 //   pause: "all" (the whole clock stops off screen) | "loop" (only the loop's clock stops)
 //   gaps: "tick" (rAF runs through gaps in the timeline) | "timer" (rAF sleeps in gaps; a timer wakes it) | "stall"
 //         (rAF sleeps in gaps and nothing wakes it: the live page never plays the track after a gap)
@@ -60,9 +62,9 @@ function step(h) {
   S.t += h;
   const ms = S.t * 1000;
   if (M.kind === "live") {
-    const p = seekMode ? pointerAt(ms) : hand;
+    const p = reduced && M.deaf ? { down: false, x: 0, y: 0 } : seekMode ? pointerAt(ms) : hand;
     if (p.down) {
-      const nx = p.x - CX, ny = p.y - CY;
+      const nx = p.x - CX, ny = M.xOnly ? 0 : p.y - CY;
       if (S.down && h > 0) { S.vx = (nx - S.x) / h; S.vy = (ny - S.y) / h; }
       S.x = nx; S.y = ny; S.spring = false;
     } else if (S.down) {
@@ -102,7 +104,7 @@ function values() {
     const L = M.loop;
     const w = (2 * Math.PI * S.loopT) / L.periodS;
     const shape = L.shape === "drift" ? (Math.sin(w) + Math.sin(w / M.drift)) / 2 : Math.sin(w);
-    out[L.name] = L.base + (loopOn() ? L.amp * shape : 0);
+    out[L.name] = (L.add ? out[L.name] : L.base) + (loopOn() ? L.amp * shape : 0);
   }
   return out;
 }

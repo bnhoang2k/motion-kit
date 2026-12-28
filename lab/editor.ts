@@ -1,18 +1,17 @@
-import { LIMITS } from "../src/core/validate.ts";
+import { LIMITS, limitsFor } from "../src/core/validate.ts";
 import { peakOvershoot } from "../src/core/spring.ts";
 import type { Feel, MoveName, Reduced } from "../src/core/types.ts";
 import type { EditPath, MoveKey } from "../src/lab-server/state.ts";
 
-export interface EditorState {
+interface EditorState {
   feelName: string;
   feel: Feel;
   move: MoveName;
-  editable: boolean;
   motionPath: string;
 }
 
 /** Sets one value on the feel. The caller updates `s.feel` in place before it returns. */
-export type OnEdit = (path: EditPath, value: number | Reduced) => void;
+type OnEdit = (path: EditPath, value: number | Reduced) => void;
 
 /** Sliders for one feel and move. After every edit it redraws from `s.feel`, so a control never shows a value the config does not hold. */
 export function mountEditor(root: HTMLElement, s: EditorState, onEdit: OnEdit, onCopy: (text: string) => void): void {
@@ -34,7 +33,7 @@ export function mountEditor(root: HTMLElement, s: EditorState, onEdit: OnEdit, o
     const out = document.createElement("span");
     out.className = "num";
     const input = document.createElement("input");
-    Object.assign(input, { type: "range", min: String(lo), max: String(hi), step: String(step), disabled: !s.editable });
+    Object.assign(input, { type: "range", min: String(lo), max: String(hi), step: String(step) });
     input.addEventListener("input", () => {
       onEdit(path, Number(input.value));
       redraw();
@@ -49,7 +48,7 @@ export function mountEditor(root: HTMLElement, s: EditorState, onEdit: OnEdit, o
 
   const mp = <K extends MoveKey>(k: K) => ["moves", s.move, k] as const;
   slider("Duration", () => m.visualDuration, LIMITS.visualDuration, mp("visualDuration"), (v) => `${v.toFixed(2)} s`);
-  slider("Bounce", () => m.bounce, LIMITS.bounce, mp("bounce"), (v) => v.toFixed(2));
+  slider("Bounce", () => m.bounce, limitsFor(s.feel).bounce, mp("bounce"), (v) => v.toFixed(2));
   if (m.amount !== undefined) slider("Amount", () => m.amount!, LIMITS.amount, mp("amount"), (v) => v.toFixed(2));
   slider("Stagger", () => s.feel.stagger, LIMITS.stagger, ["stagger"], (v) => `${Math.round(v * 1000)} ms`, 0.005);
 
@@ -64,7 +63,7 @@ export function mountEditor(root: HTMLElement, s: EditorState, onEdit: OnEdit, o
   reduced.className = "seg";
   reduced.style.padding = "0";
   for (const r of ["instant", "fade"] as Reduced[]) {
-    const b = Object.assign(document.createElement("button"), { type: "button", textContent: r === "instant" ? "Jump" : "Fade", disabled: !s.editable });
+    const b = Object.assign(document.createElement("button"), { type: "button", textContent: r === "instant" ? "Jump" : "Fade" });
     b.addEventListener("click", () => {
       onEdit(mp("reduced"), r);
       redraw();
@@ -75,11 +74,9 @@ export function mountEditor(root: HTMLElement, s: EditorState, onEdit: OnEdit, o
   root.append(Object.assign(document.createElement("div"), { className: "meta", textContent: "Reduced motion" }), reduced);
   redraw();
 
-  if (s.editable) {
-    // A reference to this feel in its motion.json, for pasting into a note or a prompt.
-    const copy = Object.assign(document.createElement("button"), { type: "button", textContent: "Copy reference" });
-    copy.style.marginTop = "12px";
-    copy.addEventListener("click", () => onCopy(`${s.motionPath}#${s.feelName}`));
-    root.append(copy);
-  }
+  // A reference to this feel in its motion.json, for pasting into a note or a prompt.
+  const copy = Object.assign(document.createElement("button"), { type: "button", textContent: "Copy reference" });
+  copy.style.marginTop = "12px";
+  copy.addEventListener("click", () => onCopy(`${s.motionPath}#${s.feelName}`));
+  root.append(copy);
 }

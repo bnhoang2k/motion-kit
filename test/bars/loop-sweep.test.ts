@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { closeBrowser, openPage } from "../../src/gate/harness.ts";
-import { kindGate, loopSet, type KindVerdict } from "../../src/gate/kind-gate.ts";
+import { kindGate } from "../../src/gate/kind-gate.ts";
+import { loopSet } from "../../src/gate/motion.ts";
 import { loopSlug, writeLoopPage, type LoopSpec } from "./loop-pages.ts";
 import { bob, breath, ruleLines, stallsPage, tracksPage } from "./rest-pages.ts";
 import "./sweep-priority.ts";
+import { linesOf } from "./gate-shared.ts";
 
 const LOOP_PAGES = path.resolve(import.meta.dirname, "../fixtures/gate-pages/loops");
 
@@ -81,6 +83,8 @@ const faulty: [LoopSpec, string][] = [
   [{ shape: "pops", periodS: 1, leadS: 0 }, "suddenJumps"],
   // A hop that lands is pulses, so the drifting hop, no loop, breaks the pulse attack bound.
   [{ shape: "drift", periodS: 1.6, leadS: 0 }, "envelope"],
+  // Three slow flashes that stop are three pulses, as one or two are, whatever the gap between them.
+  ...[1, 1.5, 2.5, 4].map((periodS): [LoopSpec, string] => [{ shape: "flashes", periodS, leadS: 0.3 }, "envelope"]),
   // An opacity loop that dips past its rest: opacity never overshoots, in a loop too.
   [{ shape: "shimmerOver", periodS: 1.6, leadS: 0 }, "overshoot"],
   [{ shape: "shimmerOver", periodS: 4, leadS: 0.4 }, "overshoot"],
@@ -104,7 +108,6 @@ const faulty: [LoopSpec, string][] = [
   [{ shape: "homeSettle", periodS: 3, leadS: 0.3 }, "overshoot"],
 ];
 
-const failing = (v: KindVerdict) => [...new Set(v.failures.map((f) => f.slice(0, f.indexOf(":"))))].sort();
 const root = mkdtempSync(path.join(os.tmpdir(), "motion-kit-loops-"));
 
 afterAll(async () => {
@@ -120,8 +123,7 @@ describe.concurrent("the style sweep: designed idle loops", () => {
 
   // A fault may break more than one rule (a drifting hop is a slow pulse too); it must break its own.
   it.each(faulty.map(([s, rule]) => [loopSlug(s), s, rule] as const))("%s fails %s", async (_, spec, rule) => {
-    const v = await kindGate(writeLoopPage(root, spec));
-    expect(failing(v)).toContain(rule);
+    expect(await linesOf(writeLoopPage(root, spec), rule)).not.toEqual([]);
   });
 });
 
@@ -207,7 +209,7 @@ describe.concurrent("the style sweep: drift under the floor each period", () => 
   const loopsOf = async (spec: LoopSpec) => {
     const page = await openPage(writeLoopPage(root, spec));
     try {
-      return [...(await loopSet(page, await page.frames(0, 17000), [], undefined))];
+      return [...(await loopSet(page, await page.frames(0, 17000), [], undefined)).keys()];
     } finally {
       await page.close();
     }
@@ -251,15 +253,13 @@ describe.concurrent("the style sweep: idle motion that never settles", () => {
   // A pause that creeps too slowly to see is still a pause: the pulse or snap after it fails, as after a true hold.
   const envelopeFaults = [0.6, 1, 1.5].flatMap((periodS) => (["easeIntoDriftPulse", "creepPauseDriftPulse", "stutterIntoDrift"] as const).map((shape) => ({ shape, periodS, leadS: 0 })));
   it.each(envelopeFaults.map((s) => [loopSlug(s), s] as const))("%s fails envelope", async (_, spec) => {
-    const v = await kindGate(writeLoopPage(root, spec));
-    expect(failing(v)).toContain("envelope");
+    expect(await linesOf(writeLoopPage(root, spec), "envelope")).not.toEqual([]);
   });
 
   const faultySpecs: LoopSpec[] = [0.6, 1, 1.5].flatMap((periodS) =>
     (["springIntoFloat", "springIntoWind", "floatThenSettle", "springIntoCreep"] as const).map((shape) => ({ shape, periodS, leadS: 0 })),
   );
   it.each(faultySpecs.map((s) => [loopSlug(s), s] as const))("%s fails overshoot", async (_, spec) => {
-    const v = await kindGate(writeLoopPage(root, spec));
-    expect(failing(v)).toContain("overshoot");
+    expect(await linesOf(writeLoopPage(root, spec), "overshoot")).not.toEqual([]);
   });
 });

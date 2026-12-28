@@ -1,9 +1,10 @@
+import { causesOf } from "./causes.ts";
 import type { Frame, GatePage, InputSamples } from "./harness.ts";
-import { REST_FRAMES, round, spanOf, type RuleContext } from "./kind-gate.ts";
+import { spanOf, type RuleContext } from "./kind-gate.ts";
+import { median, round, roundLengths } from "./numbers.ts";
 import { explainedBy, fitSlopes, goneIn, objectOf, type ObjectRecord } from "./objects.ts";
 import { drawingsOf, excursions, lineAt, poses, restsOf, type Drawing } from "./poses.ts";
-import { roundLengths } from "./self-checks.ts";
-import { HOLD_MS, series, stillTol, valueNames } from "./series.ts";
+import { HOLD_MS, REST_FRAMES, series, stillTol, valueNames } from "./series.ts";
 import { inputSpan } from "./synthetic-input.ts";
 
 /**
@@ -12,7 +13,7 @@ import { inputSpan } from "./synthetic-input.ts";
  */
 
 /** A value tracks an input axis when it moves with it this closely during the input (|r|). */
-export const TRACK_R = 0.9;
+const TRACK_R = 0.9;
 
 /**
  * A value that moves with an input axis: the sample index it follows (a pointer's x is 1, y is 2; a scroll position
@@ -70,7 +71,7 @@ export function tracks(frames: Frame[], input: InputSamples): Track[] {
   return [...best.values()].map(({ axis, name, slope }) => ({ axis, name, slope }));
 }
 
-export function linearFit(x: number[], y: number[]): { slope: number; r: number } | null {
+function linearFit(x: number[], y: number[]): { slope: number; r: number } | null {
   const n = x.length;
   if (n < 3 || y.some((v) => !Number.isFinite(v))) return null;
   const mx = x.reduce((a, b) => a + b, 0) / n;
@@ -86,7 +87,7 @@ export function linearFit(x: number[], y: number[]): { slope: number; r: number 
 }
 
 /** A prefix fit judges a step only once it spans at least this many frames (fittedGains). */
-export const PREFIX_FRAMES = 12;
+const PREFIX_FRAMES = 12;
 
 /**
  * How far a value moves per input unit along one input axis: `leads` predicts the value from it. `at(frame)`, when
@@ -106,17 +107,22 @@ const inputOn = (input: InputSamples, axis: 1 | 2, ms: number) => (ms < inputSpa
  */
 export function fittedGains(frames: Frame[], input: InputSamples, names: string[]): Gain[] {
   const first = frames.findIndex((f) => f.ms >= inputSpan(input).start - 1e-6);
-  return fits(frames, input, names).map(({ name, axis, slope }) => ({
-    name,
-    axis,
-    gain: slope,
-    at: (frame: number) => {
-      if (first < 0 || frame - first < PREFIX_FRAMES) return slope;
-      const prefix = frames.slice(first, frame);
-      const fit = linearFit(prefix.map((f) => inputOn(input, axis, f.ms)), prefix.map((f) => f.values[name] ?? Number.NaN));
-      return fit && Math.abs(fit.r) >= TRACK_R && fit.slope !== 0 ? fit.slope : slope;
-    },
-  }));
+  // The input at each frame from its first sample on, worked out once an axis: a long drag asks for it at every step.
+  const onAxis = new Map(axesOf(input).map((axis) => [axis, first < 0 ? [] : frames.slice(first).map((f) => inputOn(input, axis, f.ms))]));
+  return fits(frames, input, names).map(({ name, axis, slope }) => {
+    const x = onAxis.get(axis)!;
+    const y = first < 0 ? [] : frames.slice(first).map((f) => f.values[name] ?? Number.NaN);
+    return {
+      name,
+      axis,
+      gain: slope,
+      at: (frame: number) => {
+        if (first < 0 || frame - first < PREFIX_FRAMES) return slope;
+        const fit = linearFit(x.slice(0, frame - first), y.slice(0, frame - first));
+        return fit && Math.abs(fit.r) >= TRACK_R && fit.slope !== 0 ? fit.slope : slope;
+      },
+    };
+  });
 }
 
 /** The harness reads stepped values raw for at most this many frames past the input's last sample (harness.ts LOOKAHEAD_FRAMES). */
@@ -150,13 +156,6 @@ export function rawWindowEnd(raw: Frame[], input: InputSamples, names: string[])
   return raw[i]!.ms;
 }
 
-/** The median of `xs` (not empty): the middle one, or the mean of the two middle ones. */
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-}
-
 /**
  * The rest gain of each value in `names` on a one-axis input. A rest is the end of a stretch where the input holds one
  * value, from the input's first sample to the end of the raw window (rawWindowEnd), with the value still over the
@@ -170,7 +169,7 @@ function median(xs: number[]): number {
 export function restGains(frames: Frame[], input: InputSamples, names: string[]): Gain[] {
   if (frames.length === 0 || input.samples.length === 0) return [];
   const [from, to] = [inputSpan(input).start, rawWindowEnd(frames, input, names)];
-  const inside = frames.map((f, i) => i).filter((i) => frames[i]!.ms >= from - 1e-6 && frames[i]!.ms <= to + 1e-6);
+  const inside = frames.map((_, i) => i).filter((i) => frames[i]!.ms >= from - 1e-6 && frames[i]!.ms <= to + 1e-6);
   if (inside.length === 0) return [];
   const at = (i: number) => inputAt(input, frames[i]!.ms)[1]!;
   const [i0, in0] = [anchorFrame(frames, input), inputBefore(input)[1]!];
@@ -201,7 +200,7 @@ export function restGains(frames: Frame[], input: InputSamples, names: string[])
 }
 
 /** A drawing step lands ahead of the input when it lands more than this many of its value's drawing steps (quantum), plus the input's own travel over the drawing before it (× gain), ahead of where the input puts it. */
-export const LEAD_STEPS = 1.5;
+const LEAD_STEPS = 1.5;
 /**
  * A drawing step jumps off the input when its residual is more than this many times the largest of its quantum, the
  * input's travel over the drawing before it (× gain), and, when that drawing is brief (shown under HOLD_MS) and the
@@ -210,10 +209,10 @@ export const LEAD_STEPS = 1.5;
  */
 export const OFF_STEPS = 1.5;
 /** A value has a quantum only with at least this many non-zero drawing steps; with fewer, only excursions judge it. */
-export const QUANTUM_STEPS = 3;
+const QUANTUM_STEPS = 3;
 
 /** The non-zero |Δvalue| of the steps between drawings `ds` that `keep` (by the index of the step's new drawing) keeps, leaving out steps into or out of a gone drawing. */
-function stepSizes(ds: Drawing[], keep: (j: number) => boolean): number[] {
+export function stepSizes(ds: Drawing[], keep: (j: number) => boolean): number[] {
   const out: number[] = [];
   for (let j = 1; j < ds.length; j++) {
     const [a, b] = [ds[j - 1]!, ds[j]!];
@@ -224,29 +223,14 @@ function stepSizes(ds: Drawing[], keep: (j: number) => boolean): number[] {
   return out;
 }
 
-const quantumOf = (sizes: number[]) => (sizes.length < QUANTUM_STEPS ? null : median(sizes));
-
-/**
- * A value's drawing step: the median |Δvalue| of the non-zero steps between drawings `ds` (the drawings of the judged
- * window), steps into or out of a gone drawing left out. Null with fewer than QUANTUM_STEPS such steps.
- */
-export const quantum = (ds: Drawing[]): number | null => quantumOf(stepSizes(ds, () => true));
+/** A value's drawing step: the median of its step sizes (stepSizes), or null with fewer than QUANTUM_STEPS of them. */
+export const quantumOf = (sizes: number[]) => (sizes.length < QUANTUM_STEPS ? null : median(sizes));
 
 /** A press of the pointer: when (ms), and where, in the viewport's CSS px. */
-export type Press = { ms: number; at: [x: number, y: number] };
+type Press = { ms: number; at: [x: number, y: number] };
 
-/** The presses of `input`: a pointer presses at each sample that is down (no flag, or 1) after one that is not, or at its first sample when that is down. A scroll has none. */
-export function pressesOf(input: InputSamples): Press[] {
-  if (input.kind !== "pointer") return [];
-  const out: Press[] = [];
-  let down = false;
-  for (const s of input.samples) {
-    const now = s[3] !== 0;
-    if (now && !down) out.push({ ms: s[0], at: [s[1], s[2]] });
-    down = now;
-  }
-  return out;
-}
+/** The presses of `input`, from its causes. A scroll has none. */
+export const pressesOf = (input: InputSamples): Press[] => causesOf(input).flatMap((c) => (c.at ? [{ ms: c.startMs, at: c.at }] : []));
 
 /**
  * A stepped value's failing drawing step in the input window. `steps` is how many of its drawing steps (quantum) it
@@ -259,9 +243,7 @@ export type Lead = { name: string; ms: number; steps: number; kind: "ahead" | "o
  * What stepLeads reads besides the frames: the stepped values to judge (`names`), their units, the viewport in CSS px,
  * whether the page is a scroll page (drawingsOf and fitSlopes), and the end of the raw window in ms (rawWindowEnd).
  */
-export type LeadRead = { names: string[]; units: Record<string, string>; view: { width: number; height: number }; scrolled: boolean; windowEnd: number };
-
-const to2 = (n: number) => Math.round(n * 100) / 100;
+type LeadRead = { names: string[]; units: Record<string, string>; view: { width: number; height: number }; scrolled: boolean; windowEnd: number };
 
 /**
  * The stepped values in `names` that stepLeads judges: each that moves an object in `objects` (the page's record), is
@@ -387,7 +369,7 @@ export function stepLeads(raw: Frame[], input: InputSamples, gains: Gain[], obje
         const before = j >= 2 && brief && judged(j - 1) ? Math.abs(a.value - ds[j - 2]!.value) : 0;
         const residual = Math.abs(b.value - a.value - gain * (inn(b.start) - inn(a.endFrame)));
         if (residual > OFF_STEPS * Math.max(q, travel, Number.isFinite(before) ? before : 0) * (1 + 1e-9) && !rounding(j, q)) {
-          out.push({ name, ms, steps: to2(residual / q), kind: "off" });
+          out.push({ name, ms, steps: roundLengths(residual / q), kind: "off" });
           break;
         }
         const s = inWindow(ms, end) ? Math.sign(gain) * oneWay(a.start, b.start) : 0;
@@ -395,13 +377,13 @@ export function stepLeads(raw: Frame[], input: InputSamples, gains: Gain[], obje
           const anchor = anchors.filter((x) => x.frame <= b.start).pop()!;
           const ahead = s * (b.value - (anchor.v + gain * (inn(b.start) - anchor.input)));
           if (ahead > (LEAD_STEPS * q + travel) * (1 + 1e-9)) {
-            out.push({ name, ms, steps: to2(ahead / q), kind: "ahead" });
+            out.push({ name, ms, steps: roundLengths(ahead / q), kind: "ahead" });
             break;
           }
         }
       }
       if (pop) {
-        out.push({ name, ms, steps: q === null ? 0 : to2(Math.abs(b.value - a.value) / q), kind: "excursion", lengths: pop.lengths });
+        out.push({ name, ms, steps: q === null ? 0 : roundLengths(Math.abs(b.value - a.value) / q), kind: "excursion", lengths: pop.lengths });
         break;
       }
     }
@@ -447,12 +429,12 @@ export type LeadWindow = { names: string[]; window: [number, number] };
 
 /**
  * The stepped values the input rules judge on a live or scroll page (leadNames, for `input` and `gainsOf`, as
- * steppedLeads reads them), and the window the envelope rule leaves out for them: from the first sample of the page's
- * whole input (ctx.input) to the end of its raw window (rawWindowEnd), where the values rest after the input. Every
- * other stepped value is judged by the envelope rule's stepped pop checks there too.
+ * steppedLeads reads them), and the window the envelope rule leaves out for them: from the first sample of `input`, where
+ * the input rule starts to judge (a hand that hovers before its press is not down yet), to the end of the raw window of the
+ * page's whole input (ctx.input, rawWindowEnd), where the values rest after it. Every other stepped value is judged by the
+ * envelope rule's stepped pop checks there too.
  */
 export async function leadWindow(page: GatePage, ctx: RuleContext, input: InputSamples, gainsOf: typeof fittedGains): Promise<LeadWindow> {
   const { raw, gains, objects, units, read } = await pageLeads(page, ctx, input, gainsOf);
-  const all = ctx.input ?? input;
-  return { names: leadNames(read.names, units, gains, objects), window: [inputSpan(all).start, rawWindowEnd(raw, all, read.names)] };
+  return { names: leadNames(read.names, units, gains, objects), window: [inputSpan(input).start, rawWindowEnd(raw, ctx.input ?? input, read.names)] };
 }

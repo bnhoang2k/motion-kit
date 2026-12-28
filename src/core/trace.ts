@@ -3,6 +3,8 @@
  * bar gate can play it. Pure: no browser, no file system. validate-bar and the bar gate both use it.
  */
 
+import { isObj, isText, round3, sameOrBothNearZero } from "./guards.ts";
+
 /**
  * Recorded input, as trace.json holds it in `input: { kind, samples }`. One sample per 1/60 s,
  * each starting with its time in ms from the start of the input.
@@ -73,18 +75,15 @@ export interface TraceJson {
    */
   tweens?: string[];
   /**
-   * Page values that are an edge of many moving parts, such as the box around 24 cards on one canvas: `{ [value]: { edge,
-   * parts } }`, `edge` one of top, bottom, left, right, width and height, and `parts` the names of 2 or more objects in
-   * `__state().objects`. Such a value turns when another part becomes the extreme one, not because a body passes its rest,
-   * so the kind gate's envelope leaves out its pulse attack and its `overshoot` rule leaves it out. The kind gate's
-   * `extents` rule checks that in every frame the value is that edge of the union of the drawn parts' boxes, and that the
-   * parts are a group.
+   * Names of page values the page reads off its drawing, such as the box around a group of cards or the centre of a cloud:
+   * they turn and jump as parts come and go, with no body moving. No motion rule reads them; each must be a channel's
+   * `read`, so the recording judges it (the kind gate's `measured` rule).
    */
-  extents?: Record<string, { edge: string; parts: string[] }>;
+  measured?: string[];
 }
 
-/** The edges of a union of boxes a value in `extents` may be. */
-const EXTENT_EDGES = ["top", "bottom", "left", "right", "width", "height"];
+/** The keys a trace.json may hold. */
+const KEYS: readonly string[] = ["fps", "input", "channels", "samples", "events", "cuts", "stepped", "tweens", "measured"] satisfies (keyof TraceJson)[];
 
 /** An event lands within 1 frame of its trace time. */
 export const EVENT_MS = 17;
@@ -93,11 +92,7 @@ const CHANNELS = [2, 5] as const;
 /** The gate seeks in 1/60 s frames, so the trace holds one sample per 1/60 s. */
 export const TRACE_FPS = 60;
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
-const round = (n: number) => Math.round(n * 1000) / 1000;
-const same = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
 
 /** A sample time sits on the 1/60 s frame grid: k * 1000 / 60 for a whole k, within a relative 1e-9. */
 function onFrameGrid(ms: number): boolean {
@@ -120,11 +115,13 @@ export function checkTrace(value: unknown): { trace: TraceJson | undefined; shap
   const tolerance: string[] = [];
   const p = (msg: string) => shape.push(`trace.json: ${msg}`);
   if (!isObj(value)) return { trace: undefined, shape: ["trace.json: must be an object"], tolerance };
+  for (const k of Object.keys(value)) if (!KEYS.includes(k)) p(`${k}: unknown key`);
   if (value.fps !== TRACE_FPS) p(`fps must be ${TRACE_FPS}, got ${JSON.stringify(value.fps)}; the gate seeks in 1/60 s frames and events land within ${EVENT_MS} ms`);
 
   const input = value.input;
   if (!isObj(input) || !Array.isArray(input.samples)) p("input must be { kind, samples }");
   else {
+    const before = shape.length;
     const width = input.kind === "pointer" ? 3 : input.kind === "scroll" ? 2 : input.kind === "none" ? 0 : -1;
     // A pointer sample may carry a 4th number, down: 0 lifts the pointer, so one input can hold two presses.
     const pointerSample = (s: unknown[]) => s.every(isNum) && (s.length === 3 || (s.length === 4 && (s[3] === 0 || s[3] === 1)));
@@ -133,6 +130,13 @@ export function checkTrace(value: unknown): { trace: TraceJson | undefined; shap
     else if (input.kind === "pointer") {
       if (!input.samples.every((s) => Array.isArray(s) && pointerSample(s))) p("each pointer input sample must be [ms, x, y] or [ms, x, y, down] with down 0 or 1");
     } else if (!input.samples.every((s) => Array.isArray(s) && s.length === width && s.every(isNum))) p(`each ${String(input.kind)} input sample must be ${width} numbers`);
+    // A recorded input plays: it has a sample, and its times start at 0 or later and run forward. They need not sit on
+    // the frame grid, since the input is what the browser saw.
+    if (width > 0 && shape.length === before) {
+      const times = (input.samples as number[][]).map((s) => s[0]!);
+      if (times.length === 0) p(`a ${String(input.kind)} input needs at least one sample`);
+      else if (times.some((t, i) => t < 0 || (i > 0 && !(t > times[i - 1]!)))) p("input sample times must be 0 or more and run forward");
+    }
   }
 
   const channels = Array.isArray(value.channels) ? value.channels : undefined;
@@ -152,8 +156,8 @@ export function checkTrace(value: unknown): { trace: TraceJson | undefined; shap
     if (!(isNum(c.rebuildError) && c.rebuildError >= 0)) p(`${where}.rebuildError must be a number, 0 or above`);
     if (shape.length > before) return;
     const want = toleranceFor(c.unit as string, c.rebuildError as number);
-    if (!same(c.tolerance as number, want)) {
-      tolerance.push(`trace.json: ${String(c.name)} tolerance ${String(c.tolerance)}, but max(2 x rebuildError ${String(c.rebuildError)}, ${String(c.unit)} floor ${TOLERANCE_FLOORS[c.unit as string]}) is ${round(want)}`);
+    if (!sameOrBothNearZero(c.tolerance as number, want)) {
+      tolerance.push(`trace.json: ${String(c.name)} tolerance ${String(c.tolerance)}, but max(2 x rebuildError ${String(c.rebuildError)}, ${String(c.unit)} floor ${TOLERANCE_FLOORS[c.unit as string]}) is ${round3(want)}`);
     }
   });
 
@@ -184,16 +188,13 @@ export function checkTrace(value: unknown): { trace: TraceJson | undefined; shap
     if (!(Array.isArray(value.tweens) && value.tweens.every((n) => typeof n === "string" && n !== ""))) p("tweens must be a list of value names");
     else if (new Set(value.tweens).size !== value.tweens.length) p("tweens names a value twice");
   }
-  if (value.extents !== undefined) {
-    if (!isObj(value.extents)) p("extents must map each value name to { edge, parts }");
-    else
-      for (const [name, e] of Object.entries(value.extents)) {
-        if (!isObj(e)) p(`extents.${name} must be { edge, parts }`);
-        else {
-          if (typeof e.edge !== "string" || !EXTENT_EDGES.includes(e.edge)) p(`extents.${name}.edge must be one of ${EXTENT_EDGES.join(", ")}`);
-          if (!(Array.isArray(e.parts) && e.parts.every(isText) && new Set(e.parts).size >= 2 && new Set(e.parts).size === e.parts.length)) p(`extents.${name}.parts must list 2 or more distinct object names`);
-        }
-      }
+  if (value.measured !== undefined) {
+    if (!(Array.isArray(value.measured) && value.measured.every((n) => typeof n === "string" && n !== ""))) p("measured must be a list of value names");
+    else if (new Set(value.measured).size !== value.measured.length) p("measured names a value twice");
+    else if (Array.isArray(value.channels)) {
+      const reads = value.channels.map((c) => (isObj(c) ? c.read : undefined));
+      for (const n of value.measured as string[]) if (!reads.includes(n)) p(`measured names ${n}, which no channel reads`);
+    }
   }
   return { trace: shape.length === 0 ? (value as unknown as TraceJson) : undefined, shape, tolerance };
 }

@@ -2,7 +2,8 @@ export interface DialEntry {
   knob: string;
   value: number | { visualDuration: number; bounce: number };
   unit: string;
-  bar: string | null;
+  /** The bar this value was read from. A public copy leaves it out for a bar it does not ship. */
+  bar?: string;
   path: string | string[];
   row: string;
   base?: boolean;

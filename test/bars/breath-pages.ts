@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -21,7 +21,6 @@ export type Breath = { periodS?: number; amp?: number; introS?: number; fadeS?: 
 export function breathPage(dir: string, b: Breath = {}, fault = ""): string {
   const out = mkdtempSync(path.join(dir, "choreo-breath-"));
   const motion = { periodS: 3.14, amp: 0.02, fadeS: 0.5, introS: 0, lead: 0, idleUntilTap: false, ...b };
-  mkdirSync(out, { recursive: true });
   const file = path.join(out, "index.html");
   writeFileSync(
     file,

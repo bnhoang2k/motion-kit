@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { causedWindows, causesOf, repeatCause, type Cause } from "../src/gate/causes.ts";
+import { causedWindows, causesOf, firstPress, onFrames, repeatCause, type Cause } from "../src/gate/causes.ts";
 import { FRAME_MS, type Frame, type InputSamples } from "../src/gate/harness.ts";
 import { lastMoveMs } from "../src/gate/series.ts";
 
@@ -39,6 +39,64 @@ describe("causesOf", () => {
   it("makes the page load the one cause when there is no input", () => {
     expect(causesOf(null)).toEqual([{ kind: "load", startMs: 0, stopMs: 0 }]);
     expect(causesOf({ kind: "pointer", samples: [] })).toEqual([{ kind: "load", startMs: 0, stopMs: 0 }]);
+  });
+});
+
+describe("firstPress", () => {
+  const pointer = (...samples: [number, number, number, (0 | 1)?][]) => ({ kind: "pointer" as const, samples: samples as [number, number, number][] });
+  const hover = [[0, 90, 200, 0], [grid(1), 95, 200, 0]] as [number, number, number, 0][];
+  const press = [[grid(2), 100, 200, 1], [grid(3), 110, 200, 1]] as [number, number, number, 1][];
+  const lift = [grid(4), 110, 200, 0] as [number, number, number, 0];
+
+  it("skips a hover before the press and stops before the lift, and upTo keeps the hover", () => {
+    const input = pointer(...hover, ...press, lift, [grid(60), 300, 400, 1], [grid(61), 300, 400, 0]);
+    expect(firstPress(input)).toEqual({ press: pointer(...press), upTo: pointer(...hover, ...press), held: false, gapMs: expect.closeTo(FRAME_MS, 6) });
+    // The cause list starts at the same sample.
+    expect(causesOf(input)[0]).toEqual({ kind: "press", startMs: grid(2), stopMs: grid(4), at: [100, 200] });
+  });
+
+  it("is the whole input when it starts down and never lifts, with or without down flags", () => {
+    const flagged = pointer(...press);
+    expect(firstPress(flagged)).toEqual({ press: flagged, upTo: flagged, held: false, gapMs: expect.closeTo(FRAME_MS, 6) });
+    const bare = pointer([grid(2), 100, 200], [grid(3), 110, 200]);
+    expect(firstPress(bare)).toEqual({ press: bare, upTo: bare, held: false, gapMs: expect.closeTo(FRAME_MS, 6) });
+  });
+
+  it("holds the hand's place until a lift that comes later than the next sample would", () => {
+    const late = [grid(9), 110, 200, 0] as [number, number, number, 0];
+    const held = pointer(...press, [grid(9), 110, 200, 1]);
+    expect(firstPress(pointer(...press, late))).toEqual({ press: held, upTo: held, held: true, gapMs: expect.closeTo(FRAME_MS, 6) });
+    expect(firstPress(pointer(...hover, ...press, late)).upTo).toEqual(pointer(...hover, ...held.samples));
+    // A log's times wander, and a slow one has a sample every few frames: a lift one sample later is no hold.
+    expect(firstPress(pointer(...press, [grid(4) + 5, 110, 200, 0])).held).toBe(false);
+    const slow = [2, 5, 8].map((k): [number, number, number, 1] => [grid(k), 100 + k, 200, 1]);
+    expect(firstPress(pointer(...slow, [grid(11), 108, 200, 0])).held).toBe(false);
+    expect(firstPress(pointer(...slow, [grid(13), 108, 200, 0])).held).toBe(true);
+  });
+
+  it("holds no press sample when the pointer never goes down", () => {
+    expect(firstPress(pointer(...hover)).press.samples).toEqual([]);
+  });
+});
+
+describe("onFrames", () => {
+  const pointer = (...samples: [number, number, number, (0 | 1)?][]) => ({ kind: "pointer" as const, samples: samples as [number, number, number][] });
+
+  it("gives back an input whose samples sit on the frames", () => {
+    const input = pointer([grid(2), 100, 200, 1], [grid(3), 110, 200, 1], [grid(4), 110, 200, 0]);
+    expect(onFrames(input)).toBe(input);
+  });
+
+  it("moves each sample to the first frame at or after it, and keeps the last of those that share one", () => {
+    expect(onFrames(pointer([31, 1, 0], [34, 2, 0], [42, 3, 0], [50.4, 4, 0]))).toEqual(pointer([grid(2), 1, 0], [grid(3), 3, 0], [grid(4), 4, 0]));
+  });
+
+  it("keeps the spot a press lands on when a move shares its frame", () => {
+    expect(onFrames(pointer([30, 1, 0, 0], [31, 1, 0, 1], [32, 9, 0, 1], [49, 20, 0, 1], [66, 30, 0, 1]))).toEqual(pointer([grid(2), 1, 0, 0], [grid(3), 1, 0, 1], [grid(4), 30, 0, 1]));
+  });
+
+  it("keeps a frame for a press and one for its lift, however short the tap", () => {
+    expect(onFrames(pointer([30, 1, 0, 0], [31, 1, 0, 1], [32, 1, 0, 0]))).toEqual(pointer([grid(2), 1, 0, 0], [grid(3), 1, 0, 1], [grid(4), 1, 0, 0]));
   });
 });
 

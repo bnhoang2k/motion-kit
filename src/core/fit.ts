@@ -1,3 +1,5 @@
+import { toPhysics } from "./convert.ts";
+import { median, round3 } from "./guards.ts";
 import { springProgress } from "./spring.ts";
 
 export interface Sample {
@@ -17,7 +19,8 @@ export interface Fit {
   /**
    * Why `ok` is false; absent when `ok` is true.
    * "poor-fit": the spring does not match the move. Check the recording: if it is clean, the motion is not a spring;
-   * a very noisy recording of a real spring can also land here, and so can a short move with a glitched frame.
+   * a very noisy recording of a real spring can also land here, and so can a short move with a glitched frame, a
+   * spring that bounces more than MAX_BOUNCE, or one whose visualDuration is at or past MIN_VD or MAX_VD.
    * "too-few-frames": the move lasts only a few frames, so several springs fit it equally well (record at a higher frame rate).
    * "cut-short": the recording stops before the element is at rest (record longer).
    */
@@ -26,9 +29,12 @@ export interface Fit {
 
 export const FIT_OK_RMS = 0.03;
 
+/** The shortest and longest visualDuration the fit looks for, and the bounciest spring. */
 const MIN_VD = 0.04;
-const MAX_VD = 2.5;
+const MAX_VD = 3;
 const MAX_BOUNCE = 0.6;
+/** An answer this close to MAX_BOUNCE (as a bounce) or to MIN_VD or MAX_VD (as a share of them) is refused. */
+const AT_LIMIT = 0.005;
 /** A sample counts as "still" or "settled" when it is this close to its rest value, as a fraction of the distance. */
 const STILL_BAND = 0.03;
 /** A move has started when a sample is this far from the start, as a fraction of the distance. */
@@ -105,6 +111,8 @@ const MIN_SPAN = 1.5;
 const MAX_LM_ITERS = 60;
 /** Limit on one refine pass inside a concentration step: those only need to find the right valley. */
 const START_LM_ITERS = 15;
+/** A recording is evenly timed when every sample is within this share of a frame of its place. */
+const EVEN_TOLERANCE = 1e-6;
 /** Refine this many of the best coarse cells by trimmed sum, and LS_SEEDS by plain sum of squares. */
 const SEEDS = 6;
 const LS_SEEDS = 3;
@@ -125,12 +133,6 @@ function solve3(M: number[][], y: number[]): number[] | null {
   const x = [0, 0, 0];
   for (let r = 2; r >= 0; r--) x[r] = (a[r]![3]! - [r + 1, r + 2].reduce((sum, j) => sum + (j < 3 ? a[r]![j]! * x[j]! : 0), 0)) / a[r]![r]!;
   return x.every(Number.isFinite) ? x : null;
-}
-
-function median(values: number[]): number {
-  const s = values.slice().sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 }
 
 /** The k-th smallest of a[0..len) (0-based), in linear time on average. Reorders a. */
@@ -177,7 +179,8 @@ function bisquare(r: number, s: number): number {
  * Bad data does not throw once it is well formed: the numbers come back with `ok: false` and a `reason`
  * (a recording cut short, a move of only a few frames, or a motion that is not a spring).
  * Still frames before the move are fine, and the move may start between two frames.
- * Bounce is searched up to 0.6, so examples above motion-kit's 0.4 cap still report honestly.
+ * Bounce is searched up to 0.6, so examples above motion-kit's 0.4 cap still report honestly. visualDuration is searched
+ * from 0.04 to 3 s.
  *
  * Throws when there are fewer than 4 samples, when any `t` or `x` is not a finite number,
  * when `t` does not strictly increase, or when the element did not move.
@@ -229,13 +232,22 @@ export function fitSpring(samples: Sample[]): Fit {
   const P = Float64Array.from(pts, (q) => q.p);
 
   const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
+  /** The limits of the search, for (log visualDuration, bounce, tau). */
+  const low = [Math.log(MIN_VD), 0, tauLo] as const;
+  const high = [Math.log(MAX_VD), MAX_BOUNCE, tauHi] as const;
 
   // For a spring that starts at time tau, the model is x0 + amp * d * progress(t - tau). It is linear in amp, so the
   // best amp has a closed form: that is how the target is fitted, from every sample and not from the tail.
   // Every sum is weighted by w, the robust weight of each sample (all 1 until the reweighting below).
-  const w = new Float64Array(pts.length).fill(1);
-  const g = new Float64Array(pts.length);
-  const fitAmp = (vd: number, b: number, tau: number): { sse: number; amp: number } => {
+  // Both functions leave the progress of every sample in g.
+  const w = new Float64Array(m).fill(1);
+  const g = new Float64Array(m);
+  type Amp = { sse: number; amp: number };
+  const solveAmp = (gp: number, gg: number, pp: number): Amp => {
+    const amp = gg > 1e-12 ? clamp(gp / gg, MIN_AMP, MAX_AMP) : 1;
+    return { sse: pp - 2 * amp * gp + amp * amp * gg, amp };
+  };
+  const fitAmp = (vd: number, b: number, tau: number): Amp => {
     const f = springProgress(vd, b);
     let gp = 0;
     let gg = 0;
@@ -247,14 +259,57 @@ export function fitSpring(samples: Sample[]): Fit {
       gg += w[i]! * v * v;
       pp += w[i]! * P[i]! * P[i]!;
     }
-    const amp = gg > 1e-12 ? clamp(gp / gg, MIN_AMP, MAX_AMP) : 1;
-    return { sse: pp - 2 * amp * gp + amp * amp * gg, amp };
+    return solveAmp(gp, gg, pp);
+  };
+
+  // The coarse grid below is most of the reads. On an evenly timed recording it does not call exp, cos and sin for
+  // every sample: it works them out at the first moving sample and steps them along one frame at a time. It takes every
+  // weight as 1, so it is for the grid only, which runs before any reweighting.
+  const even = T.every((t, i) => Math.abs(t - T[0]! - i * dt) < EVEN_TOLERANCE * dt);
+  const plainPp = P.reduce((sum, v) => sum + v * v, 0);
+  const fitAmpStepped = (vd: number, b: number, tau: number): Amp => {
+    const { w0, dampingRatio: z } = toPhysics(vd, b);
+    let i = 0;
+    while (i < m && T[i]! <= tau) g[i++] = 0;
+    let gp = 0;
+    let gg = 0;
+    const t = i < m ? T[i]! - tau : 0;
+    const zw = z * w0;
+    const de = Math.exp(-zw * dt);
+    let e = Math.exp(-zw * t);
+    if (z < 1) {
+      const wd = w0 * Math.sqrt(1 - z * z);
+      const sine = zw / wd;
+      const dc = Math.cos(wd * dt);
+      const ds = Math.sin(wd * dt);
+      let c = Math.cos(wd * t);
+      let s = Math.sin(wd * t);
+      for (; i < m; i++) {
+        const v = 1 - e * (c + sine * s);
+        g[i] = v;
+        gp += v * P[i]!;
+        gg += v * v;
+        e *= de;
+        const next = c * dc - s * ds;
+        s = s * dc + c * ds;
+        c = next;
+      }
+    } else {
+      for (let u = w0 * t; i < m; i++, u += w0 * dt) {
+        const v = 1 - e * (1 + u);
+        g[i] = v;
+        gp += v * P[i]!;
+        gg += v * v;
+        e *= de;
+      }
+    }
+    return solveAmp(gp, gg, plainPp);
   };
 
   type Cand = { lv: number; b: number; tau: number; sse: number; amp: number };
-  const score = (lv: number, b: number, tau: number): Cand => {
-    const c = { lv: clamp(lv, Math.log(MIN_VD), Math.log(MAX_VD)), b: clamp(b, 0, MAX_BOUNCE), tau: clamp(tau, tauLo, tauHi), sse: 0, amp: 1 };
-    const fa = fitAmp(Math.exp(c.lv), c.b, c.tau);
+  const score = (lv: number, b: number, tau: number, amps = fitAmp): Cand => {
+    const c = { lv: clamp(lv, low[0], high[0]), b: clamp(b, low[1], high[1]), tau: clamp(tau, low[2], high[2]), sse: 0, amp: 1 };
+    const fa = amps(Math.exp(c.lv), c.b, c.tau);
     c.sse = Math.max(0, fa.sse);
     c.amp = fa.amp;
     return c;
@@ -264,8 +319,8 @@ export function fitSpring(samples: Sample[]): Fit {
   // residuals, so the worst quarter of the moving samples (a glitch or two) cannot move the score, and the candidate that
   // matches most samples wins, even where a wrong spring could bend through a glitch. Each candidate first gets a robust
   // amplitude (below), so that one or two bad samples do not shift the target.
-  const keep = pts.length - Math.floor(TRIM * (pts.length - (firstMove - from)));
-  const abs = new Float64Array(pts.length);
+  const keep = m - Math.floor(TRIM * (m - (firstMove - from)));
+  const abs = new Float64Array(m);
   /** Trimmed sum of squares, and the kept quantile of |residual| as a scale, at amplitude amp (g must be filled). */
   const trimmed = (amp: number): { lts: number; scale: number } => {
     for (let i = 0; i < m; i++) abs[i] = Math.abs(amp * g[i]! - P[i]!);
@@ -295,7 +350,7 @@ export function fitSpring(samples: Sample[]): Fit {
   };
   type Start = Cand & { lts: number };
   const ltsScore = (lv: number, b: number, tau: number): Start => {
-    const c = score(lv, b, tau);
+    const c = score(lv, b, tau, even ? fitAmpStepped : fitAmp);
     const amp = robustAmp(c.amp);
     return { ...c, amp, lts: trimmed(amp).lts };
   };
@@ -329,27 +384,50 @@ export function fitSpring(samples: Sample[]): Fit {
   // Unweighted residuals, model minus data, as a fraction of the first-guess distance.
   const rawResiduals = (c: Cand): number[] => {
     const { amp } = fitAmp(Math.exp(c.lv), c.b, c.tau);
-    return pts.map((q, i) => amp * g[i]! - q.p);
+    const out = new Array<number>(m);
+    for (let i = 0; i < m; i++) out[i] = amp * g[i]! - P[i]!;
+    return out;
   };
-  // Weighted residuals: their sum of squares is the weighted sse that score() reports.
-  const residuals = (c: Cand): number[] => rawResiduals(c).map((r, i) => Math.sqrt(w[i]!) * r);
+  // Weighted residuals: their sum of squares is the weighted sse that score() reports. refine() reads them often, so it
+  // keeps its own arrays, and sw holds the square roots of the weights.
+  const sw = new Float64Array(m);
+  const resid = new Float64Array(m);
+  const cols = [new Float64Array(m), new Float64Array(m), new Float64Array(m)] as const;
+  const residualsInto = (out: Float64Array, lv: number, b: number, tau: number): void => {
+    const { amp } = fitAmp(Math.exp(lv), b, tau);
+    for (let i = 0; i < m; i++) out[i] = sw[i]! * (amp * g[i]! - P[i]!);
+  };
+  const dot = (a: Float64Array, b: Float64Array): number => {
+    let sum = 0;
+    for (let i = 0; i < m; i++) sum += a[i]! * b[i]!;
+    return sum;
+  };
   const refine = (start: Cand, maxIters = MAX_LM_ITERS): Cand => {
     let cur = start;
-    let r0 = residuals(cur);
+    for (let i = 0; i < m; i++) sw[i] = Math.sqrt(w[i]!);
+    residualsInto(resid, cur.lv, cur.b, cur.tau);
     let lambda = 1e-3;
     const h = [1e-4, 1e-4, dt * 1e-3];
     for (let iter = 0; iter < maxIters; iter++) {
       // Forward-difference Jacobian, one column per parameter.
-      const cols = [0, 1, 2].map((i) => {
-        const r = residuals({ ...cur, lv: cur.lv + (i === 0 ? h[0]! : 0), b: cur.b + (i === 1 ? h[1]! : 0), tau: cur.tau + (i === 2 ? h[2]! : 0) });
-        return r.map((v, k) => (v - r0[k]!) / h[i]!);
+      cols.forEach((col, i) => {
+        residualsInto(col, cur.lv + (i === 0 ? h[0]! : 0), cur.b + (i === 1 ? h[1]! : 0), cur.tau + (i === 2 ? h[2]! : 0));
+        for (let k = 0; k < m; k++) col[k] = (col[k]! - resid[k]!) / h[i]!;
       });
-      const A = [0, 1, 2].map((i) => [0, 1, 2].map((j) => cols[i]!.reduce((sum, v, k) => sum + v * cols[j]![k]!, 0)));
-      const g = [0, 1, 2].map((i) => cols[i]!.reduce((sum, v, k) => sum + v * r0[k]!, 0));
+      const A = cols.map((a) => cols.map((b) => dot(a, b)));
+      const grad = cols.map((col) => dot(col, resid));
+      // A parameter that sits at a limit, where the step would push it further, is left out of the step. Otherwise the
+      // search keeps pushing against the limit, as it does for a spring past MAX_BOUNCE.
+      [cur.lv, cur.b, cur.tau].forEach((at, i) => {
+        if (!((at >= high[i]! && grad[i]! < 0) || (at <= low[i]! && grad[i]! > 0))) return;
+        for (let j = 0; j < 3; j++) A[i]![j] = A[j]![i] = 0;
+        A[i]![i] = 1;
+        grad[i] = 0;
+      });
       let moved = false;
       for (let tries = 0; tries < 12 && !moved; tries++) {
         const M = A.map((row, i) => row.map((v, j) => (i === j ? v * (1 + lambda) + 1e-12 : v)));
-        const step = solve3(M, g.map((v) => -v));
+        const step = solve3(M, grad.map((v) => -v));
         if (!step) {
           lambda *= 10;
           continue;
@@ -359,7 +437,7 @@ export function fitSpring(samples: Sample[]): Fit {
           const gain = cur.sse - next.sse;
           const tiny = Math.abs(next.lv - cur.lv) < 1e-7 && Math.abs(next.b - cur.b) < 1e-7 && Math.abs(next.tau - cur.tau) < dt * 1e-7;
           cur = next;
-          r0 = residuals(cur);
+          residualsInto(resid, cur.lv, cur.b, cur.tau);
           lambda = Math.max(lambda / 4, 1e-9);
           moved = true;
           // Stop when the loss or the step becomes negligible (a step of 1e-7 is far below the fit's bar).
@@ -470,10 +548,12 @@ export function fitSpring(samples: Sample[]): Fit {
   // with no idle frames, and a glitch does not inflate it.
   const noisy = scale / best.amp > NOISY_SCALE;
 
-  const round = (v: number) => Math.round(v * 1000) / 1000;
-  const fit = { visualDuration: round(vd), bounce: round(best.b), rms };
+  const fit = { visualDuration: round3(vd), bounce: round3(best.b), rms };
   if (rms > FIT_OK_RMS) return { ...fit, ok: false, reason: "poor-fit" };
   if (vd / dt < (noisy ? MIN_FRAMES_NOISY : MIN_FRAMES)) return { ...fit, ok: false, reason: "too-few-frames" };
+  // A value at the end of the search is where the search stopped, not a value that was measured.
+  const stopped = best.b >= high[1] - AT_LIMIT || best.lv >= high[0] - AT_LIMIT || best.lv <= low[0] + AT_LIMIT;
+  if (stopped) return { ...fit, ok: false, reason: "poor-fit" };
   // Backstop. On a move of only a few frames per visualDuration, a wrong spring can bend through a glitch, so the
   // robust fit is not trusted there when any sample sits far off it, or when the robust start found another spring.
   if (vd / dt < ROBUST_FRAMES) {

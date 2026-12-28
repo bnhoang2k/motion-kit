@@ -1,0 +1,173 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="motion-kit-kind" content="sim"><title>h22c-sim-ball-threes</title>
+<style>html{background:#fff}body{margin:0;height:100%;overflow:hidden}.o{position:fixed;background:#246}</style></head><body>
+<div id="a" class="o" style="left:600px;top:200px;width:60px;height:60px;border-radius:30px"></div>
+<script>
+const MOTION = {"maxStep":0.05,"h":300,"g":2400,"e":0.55,"n":5};
+(function () {
+  const FRAME = 1000 / 60;
+  const SEEK = new URLSearchParams(location.search).has("seek");
+  const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const clone = (o) => structuredClone(o);
+
+  function sampleAt(samples, t) {
+    let cur = null;
+    for (const s of samples) {
+      if (s[0] <= t + 1e-6) cur = s;
+      else break;
+    }
+    if (!cur) return { x: NaN, y: NaN, down: false, scrollY: 0 };
+    if (cur.length === 2) return { x: NaN, y: NaN, down: false, scrollY: cur[1] };
+    const last = samples[samples.length - 1];
+    const after = t > last[0] + 1e-6;
+    return { x: cur[1], y: cur[2], down: !after && cur[3] !== 0, scrollY: 0 };
+  }
+
+  function run(spec) {
+    const samples = Array.isArray(window.__input) ? window.__input : [];
+    const live = { x: NaN, y: NaN, down: false };
+    const inputAt = (t) => (SEEK ? sampleAt(samples, t) : { x: live.x, y: live.y, down: live.down, scrollY: window.scrollY });
+    let cur = spec.init();
+    let curT = 0;
+    window.__state = () => spec.report(cur, curT);
+    const scrollTo = (t) => {
+      if (spec.kind === "scroll" && SEEK) window.scrollTo(0, inputAt(t).scrollY || 0);
+    };
+    if (SEEK) {
+      let cache = null;
+      window.__seek = (ms) => {
+        const K = Math.floor(ms / FRAME + 1e-9);
+        let k0 = 0;
+        let st;
+        if (cache && cache.k <= K) {
+          k0 = cache.k;
+          st = clone(cache.state);
+        } else st = spec.init();
+        for (let k = k0; k < K; k++) {
+          const tEnd = (k + 1) * FRAME;
+          spec.step(st, FRAME / 1000, inputAt(tEnd), tEnd);
+        }
+        cache = { k: K, state: clone(st) };
+        const rem = ms - K * FRAME;
+        if (rem > 1e-9) spec.step(st, rem / 1000, inputAt(ms), ms);
+        cur = st;
+        curT = ms;
+        scrollTo(ms);
+        spec.render(st, ms);
+      };
+      spec.render(cur, 0);
+      return;
+    }
+    // Live loop.
+    let t = 0;
+    let last = null;
+    let raf = 0;
+    let still = 0;
+    let prev = null;
+    const snapshot = () => {
+      const v = spec.report(cur, t).values;
+      return Object.keys(v).map((k) => v[k]);
+    };
+    const tick = (ts) => {
+      raf = 0;
+      if (last === null) last = ts;
+      let dt = Math.min(ts - last, spec.cap);
+      last = ts;
+      while (dt > 1e-9) {
+        const h = Math.min(dt, FRAME);
+        t += h;
+        spec.step(cur, h / 1000, inputAt(t), t);
+        dt -= h;
+      }
+      curT = t;
+      spec.render(cur, t);
+      const now = snapshot();
+      const moved = !prev || now.some((v, i) => Math.abs(v - prev[i]) > 0.001);
+      prev = now;
+      still = moved ? 0 : still + 1;
+      if (document.hidden) return;
+      const caused = spec.kind === "choreo" || spec.kind === "sim";
+      const keep = spec.kind === "idle" ? !REDUCED : still < 3 || (spec.busy ? spec.busy(cur) : false) || live.down;
+      if (keep) raf = requestAnimationFrame(tick);
+    };
+    const wake = () => {
+      still = 0;
+      if (!raf && !document.hidden) {
+        last = null;
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    addEventListener("pointerdown", (e) => {
+      live.x = e.clientX;
+      live.y = e.clientY;
+      live.down = true;
+      wake();
+    });
+    addEventListener("pointermove", (e) => {
+      live.x = e.clientX;
+      live.y = e.clientY;
+      wake();
+    });
+    addEventListener("pointerup", (e) => {
+      live.x = e.clientX;
+      live.y = e.clientY;
+      live.down = false;
+      wake();
+    });
+    addEventListener("scroll", wake, { passive: true });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0;
+      } else wake();
+    });
+    spec.render(cur, 0);
+    wake();
+  }
+
+  // Helpers.
+  const boxOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return [r.x, r.y, Math.max(1, r.width), Math.max(1, r.height)];
+  };
+  const frameOf = (t) => Math.floor(t / FRAME + 1e-6);
+  // A page that is a pure function of time (and, for choreo or sim, of the first press's time).
+  // spec.draw(tMs, inp, s) sets the DOM and returns the record; s.tap is the first press time or null.
+  function pure(spec) {
+    let rec = null;
+    run({
+      kind: spec.kind,
+      cap: spec.cap,
+      init: () => ({ t: 0, tap: null, inp: null }),
+      step: (s, dt, inp, t) => {
+        s.t = t;
+        s.inp = inp;
+        if (inp.down && s.tap === null) s.tap = t;
+        if (spec.step) spec.step(s, inp, t);
+        s.was = inp.down;
+      },
+      render: (s) => {
+        rec = spec.draw(s.t, s.inp || { x: NaN, y: NaN, down: false, scrollY: 0 }, s);
+      },
+      report: () => rec,
+      busy: (s) => (spec.busy ? spec.busy(s) : false),
+    });
+  }
+  const place = (el, x, y, w, h) => {
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    el.style.width = w + "px";
+    el.style.height = h + "px";
+  };
+  window.MK = { run, pure, place, SEEK, REDUCED, FRAME, boxOf, frameOf, clone };
+})();
+
+const $ = (id) => document.getElementById(id);
+const Q = (t, n) => Math.floor(MK.frameOf(t) / n) * n / 60;
+const eo = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
+const R = MK.REDUCED, M = MOTION;
+MK.pure({ kind: "sim", cap: M.maxStep * 1000, busy:(s)=>s.tap!==null&&s.t-s.tap<1900, draw(t, inp, s) {
+const T=s.tap===null?0:Math.max(0,Q(t,3)-Q(s.tap,3)); let y=0; if(s.tap!==null){ if(R) y=M.h; else { let u=T, v=0, hh=M.h, d=Math.sqrt(2*M.h/M.g); if(u<d) y=M.g*u*u/2; else { u-=d; v=M.g*d*M.e; y=M.h; for(let i=0;i<M.n;i++){ const f=2*v/M.g; if(u<f){ y=M.h-(v*u-M.g*u*u/2); break;} u-=f; v*=M.e; } } } }
+$("a").style.transform=`translateY(${y}px)`; return {values:{y},events:{},units:{"y":"px"},stepped:["y"],objects:{a:{box:MK.boxOf($("a")),moves:["y"]}}};
+} });
+</script></body></html>

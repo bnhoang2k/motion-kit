@@ -12,6 +12,6 @@ const MOTION = { travelPx: 200, slideS: 0.4, staggerS: 0.12, ...{ top: 0, growPx
 const UNITS = { y: "px" };
 function valuesAfter(d) { if (d === null) return { y: 0 }; const M = MOTION; return { y: M.top - M.growPxPerS * d * (1 - Math.cos(2 * Math.PI * d / M.periodS)) / 2 }; }
 </script>
-<script src="beats.js"></script>
+<script src="../kinds/loop-load.js"></script>
 </body>
 </html>

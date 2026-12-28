@@ -1,4 +1,5 @@
-import { FRAME_MS, type Frame } from "./harness.ts";
+import { cutAt } from "./cuts.ts";
+import type { Frame } from "./harness.ts";
 import { series, stillTol } from "./series.ts";
 
 /**
@@ -12,7 +13,7 @@ export type Box = [x: number, y: number, w: number, h: number];
 export type ObjectRecord = { box: Box; moves: string[]; halo?: number };
 
 /** The halo of an object whose record sets none... */
-export const HALO_PX = 4;
+const HALO_PX = 4;
 /** ...and the most a halo counts for, unless the object is longer than this. */
 const HALO_CAP_PX = 16;
 
@@ -80,8 +81,8 @@ const fits = new WeakMap<Frame[], Map<string, ObjectFit>>();
  * variance does not fit. A value gets null when no coordinate fits, when it changes in fewer than FIT_MIN_STEPS frame
  * steps, when it moves together with another value in `moves`, or when the object is drawn in fewer than
  * FIT_MIN_FRAMES frames. With `scrolled`, the object keeps the frame of reference, the viewport or scroll-shifted, in
- * which its centre y travels less over the run. The rules pass `rawFrames(0, spanOf(ctx))`; the result is kept for
- * that frames array, so rules that share it fit once.
+ * which its centre y travels less over the run. The result is kept for
+ * that frames array, so a rule that asks again with the same array fits once; each read of the frames makes a new array.
  */
 export function fitSlopes(frames: Frame[], object: string, moves: string[], scrolled: boolean): ObjectFit {
   let byKey = fits.get(frames);
@@ -245,7 +246,7 @@ export function ownChange(a: Box, b: Box, dScroll: number, explained: BoxChange)
  * One step of a value, in px and in object lengths: how far it moves its object's centre (`position`, over the bigger
  * box's length) and how much it changes its width or height (`size`, over the smaller box's length).
  */
-export type StepParts = { positionPx: number; sizePx: number; position: number; size: number };
+type StepParts = { positionPx: number; sizePx: number; position: number; size: number };
 
 /**
  * A step of a value by `dv` between the drawn boxes `a` and `b`. With slopes, the value's own part: its centre move
@@ -389,7 +390,7 @@ function uncaused(frames: Frame[], name: string, moves: string[], units: Record<
   const causes = moves.filter((v) => units[v] !== "index").map((v): [string, number, boolean] => [v, stillTol(series(frames, v)), fit.slopes.get(v) != null]);
   for (let i = 1; i < frames.length; i++) {
     const ms = frames[i - 1]!.ms;
-    if (cuts.some((c) => c >= ms - FRAME_MS && c <= ms + 2 * FRAME_MS)) continue;
+    if (cutAt(cuts, ms)) continue;
     const ls = scrolled ? [spike(i, false), spike(i, true)] : [spike(i, false)];
     if (ls.some((l) => l === null)) continue;
     const changing = causes.filter(([v, tol]) => Math.abs((frames[i]!.values[v] ?? Number.NaN) - (frames[i - 1]!.values[v] ?? Number.NaN)) > tol);

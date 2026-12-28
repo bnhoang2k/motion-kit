@@ -1,4 +1,5 @@
 import { runInNewContext } from "node:vm";
+import { isObj, isText, sameRelative, show } from "./guards.ts";
 import { KINDS, KNOB_FIELDS } from "./kinds.ts";
 import { checkTrace, TOLERANCE_FLOORS } from "./trace.ts";
 
@@ -127,11 +128,7 @@ export function valueAtPath(obj: unknown, keyPath: string): unknown {
   return cur;
 }
 
-const same = (a: number, b: number): boolean => a === b || Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 const isRung = (v: unknown): boolean => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 4;
-const show = (v: unknown): string => (typeof v === "number" ? String(v) : JSON.stringify(v));
 
 interface DialSetEntry { name?: unknown; unit?: unknown; meaning?: unknown }
 interface DialsEntry { knob?: unknown; bar?: unknown; path?: unknown; value?: unknown; from?: unknown }
@@ -295,7 +292,7 @@ export function validateBar(dir: string, read: (p: string) => string | undefined
             const onPage = valueAtPath(motion, path);
             if (onPage === undefined) p(`${where}.path`, `${path} is not in the MOTION block`);
             else if (typeof onPage !== "number") p(`${where}.path`, `${path} holds ${show(onPage)} in the MOTION block, not a number`);
-            else if (!same(onPage, value)) p(`${where}.value`, `${value}, but the MOTION block holds ${onPage}`);
+            else if (!sameRelative(onPage, value)) p(`${where}.value`, `${value}, but the MOTION block holds ${onPage}`);
           }
           // The kind's dial set names every dial and what it means. Only a public knob also has a dials.json entry.
           const kind = knob.split(".")[0] ?? "";
@@ -314,12 +311,12 @@ export function validateBar(dir: string, read: (p: string) => string | undefined
           if (isObj(entry.from)) {
             const raw = entry.from[path];
             if (raw === undefined) p(`${where}.path`, `${path} is not in the from map of ${file}`);
-            else if (typeof raw !== "number" || !same(raw, value)) p(`${where}.value`, `${value}, but ${file} holds ${show(raw)}`);
+            else if (typeof raw !== "number" || !sameRelative(raw, value)) p(`${where}.value`, `${value}, but ${file} holds ${show(raw)}`);
             return;
           }
           const entryPath = Array.isArray(entry.path) && entry.path.length === 1 ? entry.path[0] : entry.path;
           if (entryPath !== path) p(`${where}.path`, `${path}, but ${file} holds ${Array.isArray(entryPath) ? entryPath.join(", ") : String(entryPath)}`);
-          if (typeof entry.value !== "number" || !same(entry.value, value)) p(`${where}.value`, `${value}, but ${file} holds ${show(entry.value)}`);
+          if (typeof entry.value !== "number" || !sameRelative(entry.value, value)) p(`${where}.value`, `${value}, but ${file} holds ${show(entry.value)}`);
         };
         bar.dials.forEach((d: unknown, i) => checkDial(d, `dials[${i}]`));
       }
@@ -389,7 +386,7 @@ export function validateBar(dir: string, read: (p: string) => string | undefined
           const t = ti < 0 ? undefined : trace[ti];
           const tol = isObj(t) && typeof t.tolerance === "number" && t.tolerance > 0 ? t.tolerance : undefined;
           if (tol === undefined) return;
-          if (c.tolerance !== undefined && (typeof c.tolerance !== "number" || !same(c.tolerance, tol))) {
+          if (c.tolerance !== undefined && (typeof c.tolerance !== "number" || !sameRelative(c.tolerance, tol))) {
             problems.push(`trace.json channels[${ci}].tolerance: ${show(c.tolerance)}, but bar.json trace holds ${tol}`);
           }
           const floor = typeof c.unit === "string" && Object.hasOwn(TOLERANCE_FLOORS, c.unit) ? TOLERANCE_FLOORS[c.unit] : undefined;

@@ -1,9 +1,8 @@
 [
   {
     "knob": "idle.period",
-    "value": 4.0,
+    "value": 4,
     "unit": "s",
-    "bar": null,
     "path": "reso.loopS",
     "row": "Resonance",
     "base": true

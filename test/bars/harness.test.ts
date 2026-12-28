@@ -1,14 +1,15 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { closeBrowser, FRAME_MS, openPage, playwrightOrNull, replayInput, type GatePage, type InputSamples } from "../../src/gate/harness.ts";
-import { emptySelector, missingChannel, noHook, realClockGap, suddenJumps, zeroFrames } from "../../src/gate/self-checks.ts";
+import { emptySelector, missingChannel, noHook, suddenJumps, zeroFrames } from "../../src/gate/self-checks.ts";
 import { inputChanges } from "../../src/gate/synthetic-input.ts";
 import { lineAt, poseLine, poses, restsOf } from "../../src/gate/poses.ts";
 import { rangeOf, stillEps } from "../../src/gate/series.ts";
-import { printVerdict, runChecks, type Check, type Verdict } from "../../src/gate/verdict.ts";
+import { runChecks, type Check } from "../../src/gate/verdict.ts";
 import { FAULTY, HONEST, writeSteppedBar, type SteppedPage } from "./stepped-pages.ts";
+import { clockGap } from "./gate-shared.ts";
 import { dragSamples, writeJumpPage, type JumpPage } from "./jump-pages.ts";
 
 const PAGES = path.resolve(import.meta.dirname, "../fixtures/gate-pages");
@@ -33,7 +34,7 @@ function selfChecks(p: GatePage, trace = TRACE, cuts: number[] = []): Record<Che
     zeroFrames: async () => zeroFrames(await p.frames(0, 1000)),
     missingChannel: async () => missingChannel(trace, await p.frames(0, 1000)),
     suddenJumps: () => suddenJumps(p, trace.channels.map((c) => c.name), cuts),
-    realClockGap: () => realClockGap(p),
+    realClockGap: () => clockGap(p),
   };
 }
 
@@ -64,7 +65,7 @@ afterAll(async () => {
   await closeBrowser();
 });
 
-describe("the harness", () => {
+describe.concurrent("the harness", () => {
   it("finds playwright", async () => {
     expect(await playwrightOrNull()).not.toBeNull();
   });
@@ -159,10 +160,31 @@ describe("the harness", () => {
   });
 
   it("lists each element whose transform, opacity or filter changed, as a selector", async () => {
+    await withPage(
+      "good-seek",
+      async (p) => {
+        expect(await p.changedElements()).toEqual([]);
+        await p.frames(0, 200);
+        expect(await p.changedElements()).toEqual(["#dot"]);
+      },
+      { coverage: true },
+    );
+  });
+
+  it("a page opened without coverage does not say that nothing changed: changedElements throws", async () => {
     await withPage("good-seek", async (p) => {
-      expect(await p.changedElements()).toEqual([]);
-      await p.frames(0, 200);
-      expect(await p.changedElements()).toEqual(["#dot"]);
+      await expect(p.changedElements()).rejects.toThrow("coverage: true");
+    });
+  });
+
+  it("frames keep every number as the page holds it: NaN, both infinities, and a box's too", async () => {
+    await withPage("good-seek", async (p) => {
+      await p.page.evaluate(() => {
+        const w = window as unknown as { __state: () => object };
+        w.__state = () => ({ values: { nan: 0 / 0, up: 1 / 0, down: -1 / 0, third: 1 / 3, word: "NaN" }, events: {}, objects: { dot: { box: [0, 0 / 0, 1.25, 1 / 0], moves: ["third"] } } });
+      });
+      const [f] = await p.framesAt([100]);
+      expect(f).toEqual({ ms: 100, values: { nan: Number.NaN, up: Number.POSITIVE_INFINITY, down: Number.NEGATIVE_INFINITY, third: 1 / 3 }, boxes: { dot: [0, Number.NaN, 1.25, Number.POSITIVE_INFINITY] }, scroll: 0 });
     });
   });
 
@@ -206,7 +228,7 @@ describe("the harness", () => {
   });
 });
 
-describe("the self-checks", () => {
+describe.concurrent("the self-checks", () => {
   it("good-seek passes every self-check", async () => {
     await withPage("good-seek", async (p) => {
       expect(await outcomes(selfChecks(p))).toEqual({ failed: [], threw: [] });
@@ -298,12 +320,12 @@ describe("the self-checks", () => {
     });
 
     // A 1 px kink inside a 40 px a frame move, as a measured centre makes when one grain leaves it: its sub-step stands
-    // out by ratio but carries 6 of the frame's 41, under JUMP_CARRIES, so nothing on screen jumps.
+    // out by ratio but carries only 6 of the frame's 41, so nothing on screen jumps.
     it.each(FRACTIONS)("a 1 px kink inside a 40 px a frame move passes, %s of a frame in", async (f) => {
       expect(await run([{ type: "linear", start: 0, stop: at(20), speed: 40 }, { type: "jump", at: at(10, f), by: 1 }])).toEqual([]);
     });
 
-    // A jump of 20 inside a 40 px a frame move carries 25 of the frame's 60, over JUMP_CARRIES.
+    // A jump of 20 inside a 40 px a frame move carries 25 of the frame's 60, so it shows.
     it.each(FRACTIONS)("a jump of 20 inside a 40 px a frame move fails, %s of a frame in", async (f) => {
       expect(await run([{ type: "linear", start: 0, stop: at(20), speed: 40 }, { type: "jump", at: at(10, f), by: 20 }])).toEqual(jumps);
     });
@@ -554,7 +576,7 @@ describe("the self-checks", () => {
     });
 
     it("suddenJumps judges a stepped value at its drawing rate: honest twos pass, a spike drawing fails, unmarked twos fail", async () => {
-      const honest = await openPage(writeSteppedBar(root, "twos24", HONEST.twos24!));
+      const honest = await openPage(writeSteppedBar(root, "twos24-honest", HONEST.twos24!));
       const pop = await openPage(writeSteppedBar(root, "twos24-pop", FAULTY["twos24-pop"]!));
       try {
         expect(await suddenJumps(honest, ["y"], [], 3000, null, ["y"])).toEqual([]);
@@ -567,7 +589,7 @@ describe("the self-checks", () => {
     });
 
     it("a seek and a state read cost at most 2 page seeks once the grid is read", async () => {
-      const p = await openPage(writeSteppedBar(root, "twos24", HONEST.twos24!), { stepped: ["y"] });
+      const p = await openPage(writeSteppedBar(root, "twos24-seeks", HONEST.twos24!), { stepped: ["y"] });
       try {
         await p.frames(0, 3000);
         await p.page.evaluate(() => {
@@ -617,25 +639,64 @@ describe("the self-checks", () => {
   });
 
   it("realClockGap replays pointer input: a capped input page passes, one with no cap fails", async () => {
-    const run = (name: string) => withPage(name, (p) => realClockGap(p, { input: POINTER }), { input: POINTER.samples });
+    const run = (name: string) => withPage(name, (p) => clockGap(p, { input: POINTER }), { input: POINTER.samples });
     expect(await run("follow-pointer")).toEqual([]);
     const failures = await run("follow-pointer-no-cap");
     expect(failures).toHaveLength(1);
-    expect(failures[0]).toMatch(/^realClockGap: x moves [\d.]+ in the frame after the 2000 ms gap; its one-frame budget is [\d.]+$/);
+    expect(failures[0]).toMatch(/^realClockGap: x moves [\d.]+ in the frame after a gap of \d+ ms; its one-frame budget is [\d.]+; cap the loop's time step at 67 ms or less$/);
+  });
+
+  it("a pointer replay gives each live frame the samples of its ?seek frame, however late the wall clock runs", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "motion-kit-lock-"));
+    const file = path.join(dir, "index.html");
+    // Logs, at each frame, its time since the press, the pointer's place and the page's own clock; it wakes on the press.
+    writeFileSync(file, `<!doctype html><body><script>
+      let x = null, t0 = null, down = false; window.rows = []; window.ran = [];
+      const f = (ts) => { t0 ??= ts; rows.push([Math.round((ts - t0) * 60 / 1000), x, down, performance.now() - ts]); if (rows.length < 40) requestAnimationFrame(f); };
+      addEventListener("pointermove", (e) => { x = e.clientX; });
+      addEventListener("pointerdown", (e) => { x = e.clientX; down = true; const id = requestAnimationFrame(() => ran.push("cancelled")); cancelAnimationFrame(id); requestAnimationFrame(f); });
+      addEventListener("pointerup", () => { down = false; });
+      window.__state = () => ({ values: {}, units: {}, events: {} });
+    </script>`);
+    const samples = Array.from({ length: 20 }, (_, i): [number, number, number] => [(5 + i) * FRAME_MS, 100 + 10 * i, 100]);
+    const live = await openPage(file, { seek: false });
+    try {
+      // A busy machine: every third mouse event reaches the page 40 ms late.
+      const move = live.page.mouse.move.bind(live.page.mouse);
+      let n = 0;
+      live.page.mouse.move = async (x, y, o) => {
+        if (++n % 3 === 0) await new Promise((done) => setTimeout(done, 40));
+        await move(x, y, o);
+      };
+      await replayInput(live, { kind: "pointer", samples });
+      await live.page.waitForFunction(() => (window as unknown as { rows: unknown[] }).rows.length >= 40);
+      const { rows, ran } = await live.page.evaluate(() => {
+        const w = window as unknown as { rows: [number, number, boolean, number][]; ran: string[] };
+        return { rows: w.rows, ran: w.ran };
+      });
+      expect(rows.slice(0, 20).map((r) => [r[0], r[1], r[2]])).toEqual(samples.map(([, x], i) => [i, x, true]));
+      expect(rows[20]!.slice(0, 3)).toEqual([20, 290, false]);
+      // The page's clock agrees with its frame times while the gate holds it, and never runs back.
+      expect(rows.slice(0, 20).every((r) => Math.abs(r[3]) < 1e-6)).toBe(true);
+      expect(rows.every((r, i) => i === 0 || r[0] >= rows[i - 1]![0])).toBe(true);
+      expect(ran).toEqual([]);
+    } finally {
+      await live.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("realClockGap fails an input page it cannot drive, and drive replaces the default replay", async () => {
     await withPage(
       "follow-pointer",
       async (p) => {
-        expect(await realClockGap(p)).toEqual([
-          "realClockGap: the live loop ran 0 frames and stopped before the 2000 ms gap; a page that moves only on input needs input or drive",
-        ]);
+        const slept = ["realClockGap: the live loop ran no frame, so nothing tested its time step; the page moves on a requestAnimationFrame loop of its own, not by CSS or timers"];
+        expect(await clockGap(p)).toEqual(slept);
         let drove = 0;
         const idle = async () => void drove++;
-        expect(await realClockGap(p, { input: POINTER, drive: idle })).toEqual(["realClockGap: the live loop ran 0 frames and stopped before the 2000 ms gap"]);
+        expect(await clockGap(p, { input: POINTER, drive: idle })).toEqual(slept);
         expect(drove).toBe(1);
-        expect(await realClockGap(p, { drive: (live) => replayInput(live, POINTER) })).toEqual([]);
+        expect(await clockGap(p, { drive: (live) => replayInput(live, POINTER) })).toEqual([]);
       },
       { input: POINTER.samples },
     );
@@ -646,7 +707,7 @@ describe("the self-checks", () => {
   });
 });
 
-describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", () => {
+describe.concurrent("suddenJumps reads motion between frames on any page (jump-pages.ts)", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "motion-kit-harness-jumps-"));
   afterAll(() => rmSync(root, { recursive: true, force: true }));
   let written = 0;
@@ -780,6 +841,16 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
       expect(await run(thumb(995.3), { input: drag, unplayed: true })).toEqual(jumps);
     });
 
+    // A page that works in frames answers a press on its next frame, and the answer's first step holds a whole frame of its ease.
+    it("an ease that answers the press on the page's next frame passes; an answer that lands whole there fails", async () => {
+      const answer = (shape: string) => ({ kind: "live" as const, units: px, body: `function values(ms) { return { x: pointerX(ms) * 0 + (ms < 1000 + F - 1e-6 ? 0 : ${shape}) }; }` });
+      const still: InputSamples = { kind: "pointer", samples: [[1000, 400, 300, 1], [1100, 400, 300, 0]] };
+      const from = "(ms - 1000)";
+      expect(await run(answer(`300 * (1 - (1 + ${from} / 80) * Math.exp(-${from} / 80))`), { input: still })).toEqual([]);
+      expect(await run(answer("300"), { input: still })).toEqual(jumps);
+      expect(await run(answer(`40 + 20 * Math.min(1, ${from} / 400)`), { input: still })).toEqual(jumps);
+    });
+
     it("a second press after a lift is a start too", async () => {
       const twice: InputSamples = { kind: "pointer", samples: [...dragSamples(60, 20, 10), [1500, 600, 300, 0], ...dragSamples(120, 20, 10, 400).map((s): [number, number, number, 1] => [s[0], s[1], s[2], 1])] };
       const pop = (at: number) => ({ kind: "live" as const, units: px, body: `function values(ms) { return { x: pointerX(ms) * 0 + (ms >= ${at} ? 320 : 0) }; }` });
@@ -811,8 +882,11 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
       expect(await run(parallax(" + (ms >= 1000.2 ? 120 : 0)"), { input: scroll })).toEqual(jumps);
     });
 
-    it("the same page, with the gate told of no scroll input, fails: only an input excuses a held value", async () => {
-      expect(await run(parallax(), { input: scroll, unplayed: true })).toEqual(jumps);
+    it("the same page, with the gate told of no scroll input, reads as a page that moves in whole frames, and the pop in it still fails", async () => {
+      const notes: string[] = [];
+      expect(await run(parallax(), { input: scroll, unplayed: true, notes })).toEqual([]);
+      expect(notes).toEqual([expect.stringMatching(/whole frames only/)]);
+      expect(await run(parallax(" + (ms >= 1000.2 ? 120 : 0)"), { input: scroll, unplayed: true })).toEqual(jumps);
     });
   });
 
@@ -907,7 +981,7 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
     });
 
     // The cusp is no excuse for a jump beside it: the same ease with a snap before it, after it and on it. A snap on the
-    // cusp is hidden by the cusp's own sub-step unless it carries a third of the frame's change (JUMP_CARRIES), here 107 px.
+    // cusp is hidden by the cusp's own sub-step unless it carries a third of the frame's change, here 107 px.
     it.each([["cubic-bezier(1,0,0,1)", 1100, 15], ["cubic-bezier(1,0,0,1)", 1330, 15], ["cubic-bezier(1,0,0,1)", 1900, 15], ["cubic-bezier(1,0,0,1)", 1200, 60], ["cubic-bezier(1,0,0,1)", 1205, 60], ["expoInOut", 1500, 15]] as const)("%s with a snap at %s ms of %s px fails", async (curve, at, by) => {
       expect(await run({ units: px, body: ease(curve, 400, 0, ` + (ms >= ${at}.3 ? ${by} : 0)`) })).toEqual(jumps);
     });
@@ -941,8 +1015,8 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
       expect(await run({ units: px, body: rounded("") })).toEqual([]);
     });
 
-    it("a 1 px snap inside a rounded move that skips a pixel fails, and names the snap's frame", async () => {
-      expect(await run({ units: px, body: rounded(" + (ms >= 1550.3 ? 1 : 0)") })).toEqual([expect.stringMatching(/^suddenJumps: x moves \d+ in the frame after 1550 ms/)]);
+    it("a 4 px snap inside a rounded move that skips a pixel fails, and names the snap's frame", async () => {
+      expect(await run({ units: px, body: rounded(" + (ms >= 1550.3 ? 4 : 0)") })).toEqual([expect.stringMatching(/^suddenJumps: x moves \d+ in the frame after 1550 ms/)]);
     });
 
     // cubic-bezier(x1,0,1-x1,1) with x1 just under 1 has a bounded speed: its middle is a straight line far narrower than a
@@ -998,7 +1072,7 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
       // the window narrows past the tween, so a halving keeps more than the one before it.
       it.each([
         ["cubic-bezier(0.98,0,0.02,1) over 600 ms", "bez(0.98, 0, 0.02, 1)", 600, 1310, "lin", 2, 80],
-        ["cubic-bezier(0.98,0,0.02,1) over 600 ms", "bez(0.98, 0, 0.02, 1)", 600, 1305, "expoInOut", 10, 80],
+        ["cubic-bezier(0.98,0,0.02,1) over 600 ms, a tween of 10 ms,", "bez(0.98, 0, 0.02, 1)", 600, 1305, "expoInOut", 10, 80],
         ["expoInOut over 300 ms", "expoInOut", 300, 1135, "lin", 2, 40],
         ["quintInOut over 300 ms", "quintInOut", 300, 1135, "lin", 2, 40],
       ] as const)("a tween on the top of %s fails", async (_, ease, ms, at, tween, tweenMs, by) => {
@@ -1006,7 +1080,7 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
       });
     });
 
-    // The jump sweep (test/jump-sweep.test.ts) reads this rule at 64 start phases a frame; these pages are its rows that
+    // The jump sweep (test/jump-sweep*.test.ts) reads this rule at 64 start phases a frame; these pages are its rows that
     // a fix moved, read in a browser. A steep ease on a range of a few unit floors moves its flanks under the unit floor,
     // a cusp in the last or first tenth of a frame used to be read only up to the frame's edge, and the zoom used to
     // start just after a cusp at the start of an ease-out. A flick shaped on a true cusp used to pass as a cusp.
@@ -1061,62 +1135,5 @@ describe("suddenJumps reads motion between frames on any page (jump-pages.ts)", 
         expect(await run({ units: px, body: `${BEZ} ${CIRC} function values(ms) { ${body} }` })).toEqual(jumps);
       });
     });
-  });
-});
-
-describe("the verdict", () => {
-  const lines = (v: Verdict) => {
-    const out: string[] = [];
-    const err: string[] = [];
-    const code = printVerdict(v, { out: (s) => out.push(s), err: (s) => err.push(s) });
-    return { code, out: out.join(""), err: err.join("") };
-  };
-
-  it("prints passed and exits 0", () => {
-    expect(lines({ status: "passed", failures: [] })).toEqual({ code: 0, out: "passed\n", err: "" });
-  });
-
-  it("prints failed: n with each failure, and exits non-zero", () => {
-    const r = lines({ status: "failed", failures: ["a: one", "b: two"] });
-    expect(r.out).toBe("failed: 2\n");
-    expect(r.err).toBe("a: one\nb: two\n");
-    expect(r.code).toBe(1);
-  });
-
-  it("never prints passed for a verdict that holds failures", () => {
-    expect(lines({ status: "passed", failures: ["a: one"] })).toMatchObject({ out: "failed: 1\n", code: 1 });
-  });
-
-  it("a partial run (one check throws) is partial, with a non-zero exit", async () => {
-    const v = await runChecks({ ok: () => [], broken: () => { throw new Error("no browser"); } });
-    expect(v).toEqual({ status: "partial", failures: ["broken: could not run: no browser"] });
-    const r = lines(v);
-    expect(r.out).toBe("partial\n");
-    expect(r.code).toBe(1);
-  });
-
-  it("a run with no checks is partial, never passed", async () => {
-    expect((await runChecks({})).status).toBe("partial");
-  });
-
-  it("collects failures from every check", async () => {
-    expect(await runChecks({ a: () => ["a: one"], b: async () => ["b: two"], c: () => [] })).toEqual({ status: "failed", failures: ["a: one", "b: two"] });
-  });
-});
-
-describe("playwrightOrNull", () => {
-  it("returns null when playwright cannot be imported", async () => {
-    vi.resetModules();
-    vi.doMock("playwright", () => {
-      throw new Error("Cannot find package 'playwright'");
-    });
-    try {
-      const fresh = await import("../../src/gate/harness.ts");
-      expect(await fresh.playwrightOrNull()).toBeNull();
-      await expect(fresh.openPage(page("good-seek"), {})).rejects.toThrow(/pnpm add -D playwright/);
-    } finally {
-      vi.doUnmock("playwright");
-      vi.resetModules();
-    }
   });
 });

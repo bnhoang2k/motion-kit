@@ -1,5 +1,7 @@
-import { FRAME_MS, type GatePage } from "../../src/gate/harness.ts";
-import { forLoops, rangeOf, round, series, spanOf, stillEps, valueNames, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
+import type { Frame, GatePage } from "../../src/gate/harness.ts";
+import { FRAME_MS } from "../../src/gate/numbers.ts";
+import { forLoops, motionFor, rangeOf, round, series, spanOf, stillEps, swingOf, valueNames, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
+import { quietRead } from "../../src/gate/motion.ts";
 import { rules as idleRules } from "../idle/gate.ts";
 import { leadWindow, restGains, steppedLeads } from "../../src/gate/leads.ts";
 import { inputSpan } from "../../src/gate/synthetic-input.ts";
@@ -20,18 +22,30 @@ const reverses: KindRule = {
     const s = ctx.input.samples;
     const back = s.find((q, i) => i > 0 && q[1] < s[i - 1]![1]);
     if (!back) throw new Error("the scroll input never scrolls back");
-    const { start } = inputSpan(ctx.input);
+    const { start, end } = inputSpan(ctx.input);
     const frames = await page.frames(0, spanOf(ctx));
     const last = (ms: number) => [...frames].reverse().find((f) => f.ms < ms - 1e-6) ?? frames[0]!;
     const [a, b, c] = [last(start - FRAME_MS / 2), last(back[0]), frames[frames.length - 1]!];
+    // What a loop does by itself is not the scroll's doing: a loop is read as the page with the scroll less the page without it.
+    const motion = await motionFor(page, ctx);
+    const looping = [...motion.values()].some((m) => m.loop !== null);
+    const alone = new Map((looping ? await quietRead(page, c.ms) : []).map((f) => [f.ms, f.values]));
     const out: string[] = [];
     let moved = false;
     for (const n of valueNames(frames)) {
-      const down = (b.values[n] ?? Number.NaN) - (a.values[n] ?? Number.NaN);
-      if (!(Math.abs(down) > stillEps(rangeOf(series(frames, n))))) continue;
+      const loop = motion.get(n)?.loop ?? null;
+      const at = (f: Frame) => (f.values[n] ?? Number.NaN) - (loop ? (alone.get(f.ms)?.[n] ?? Number.NaN) : 0);
+      const down = at(b) - at(a);
+      // The scroll may shift where a loop is in its cycle: a loop with a period moves with the scroll only past its own swing.
+      const own = loop && loop.periodMs !== null ? rangeOf(await swingOf(page, frames, n, loop)) : 0;
+      if (!(Math.abs(down) > Math.max(own, stillEps(rangeOf(series(frames, n)))))) continue;
       moved = true;
-      const up = (c.values[n] ?? Number.NaN) - (b.values[n] ?? Number.NaN);
-      if (!(up * down < 0 && Math.abs(up) >= REVERSE_SHARE * Math.abs(down))) {
+      const up = at(c) - at(b);
+      const undone = (d: number, u: number) => u * d < 0 && Math.abs(u) >= REVERSE_SHARE * Math.abs(d);
+      // A drift the scroll holds still does not run on underneath: up to its last sample, the value itself is the scroll's doing.
+      const raw = (f: Frame) => f.values[n] ?? Number.NaN;
+      const held = loop !== null && loop.periodMs === null && undone(raw(b) - raw(a), raw(last(end + 1.5 * FRAME_MS)) - raw(b));
+      if (!undone(down, up) && !held) {
         out.push(`reverses: ${n} moves ${round(down)} while the page scrolls down, then ${round(up)} when it scrolls back; scrolling back reverses it`);
       }
     }

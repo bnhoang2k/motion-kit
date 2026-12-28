@@ -2,8 +2,10 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "nod
 import path from "node:path";
 import { openPage } from "../../src/gate/harness.ts";
 import { causesOf } from "../../src/gate/causes.ts";
-import { ALL_RULES, kindGate, pageInput, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
+import { ALL_RULES, checkOf, pageInput, type KindRule, type RuleContext } from "../../src/gate/kind-gate.ts";
+import { runChecks, type Check } from "../../src/gate/verdict.ts";
 import type { KindName } from "../../src/core/types.ts";
+import { linesOf } from "./gate-shared.ts";
 
 /**
  * Pages whose sequence runs past 3 s, or whose loop starts late or runs beside a sequence, on three small engines in
@@ -22,7 +24,7 @@ const REST = path.resolve(import.meta.dirname, "../fixtures/gate-pages/rest");
 
 export type RestKind = "idle" | "live" | "scroll" | "choreo" | "sim";
 
-function write(dir: string, name: string, kind: RestKind, engine: string, head: string, body: string, motion: object, extra = ""): string {
+function write(dir: string, name: string, kind: RestKind, engine: string, head: string, body: string, motion: object): string {
   const out = mkdtempSync(path.join(dir, `${name}-`));
   cpSync(path.join(REST, engine), path.join(out, engine));
   const file = path.join(out, "index.html");
@@ -60,6 +62,7 @@ export type Loop = { n: string; unit: "px" | "opacity" | "scale" | "deg"; amp: n
  * `pause` pauses it off screen, `pauseOn` says by what ("both", "vis", "io"), `resume` says how it comes back ("ok", "once"
  * for `resumeFrames` frames, "none", "loop-only": the sequence stays frozen where it was), and `lateLoopIgnoresHidden`
  * keeps a loop that has started running while the page is hidden. `creep` is a value that moves at `rate`/s, speeding up by `accel`/s each second, forever.
+ * `onReturn` is a value that rests until the page first comes back on screen, then runs on at `rate`/s, or swings by `amp` each `period`, for ever or for `forS` seconds, or eases to `to`, holds there and eases back, over `forS` seconds.
  */
 export type Stalls = {
   stop?: "rest" | "never" | "late" | "first" | "flight";
@@ -75,6 +78,7 @@ export type Stalls = {
   pieces?: Piece[];
   loops?: Loop[];
   creep?: { n: string; unit: "px" | "opacity" | "scale" | "deg"; rate: number; at: number; base?: number; accel?: number };
+  onReturn?: { n: string; unit: "px" | "opacity" | "scale" | "deg"; forS?: number } & ({ rate: number } | { amp: number; period: number } | { to: number });
 };
 
 /** A card slides out, fades, holds blank for `beat` s, then the next card slides in. */
@@ -93,7 +97,7 @@ export const slowFade = (): Piece[] => [
 
 export function stallsPage(dir: string, kind: RestKind, name: string, m: Stalls): string {
   const motion = { maxStepS: 0.05, omega: 22, restPx: 0.01, stop: "rest", pause: true, resume: "ok", ...(kind === "scroll" ? { smooth: 0.1667 } : {}), ...m };
-  const ids = [...(motion.pieces ?? []), ...(motion.loops ?? []), ...(motion.creep ? [motion.creep] : [])].map((p) => p.n);
+  const ids = [...(motion.pieces ?? []), ...(motion.loops ?? []), ...(motion.creep ? [motion.creep] : []), ...(motion.onReturn ? [motion.onReturn] : [])].map((p) => p.n);
   if (kind === "live") ids.unshift("x");
   const els = ids.map((id, i) => `<div class="el" id="${id}" style="top:${120 + i * 70}px"></div>`).join("");
   return write(
@@ -159,7 +163,7 @@ export function tracksPage(dir: string, kind: RestKind, name: string, m: Tracks)
  * the first bar. A press on the button docks the bars at `dockPx`, each `dockStaggerS` after the one before (0: the stagger of
  * the slide), so the control's own answer lasts `dockS` + 2 `dockStaggerS` at most.
  */
-export type Rider = { slideS?: number; staggerS?: number; dockS?: number; dockStaggerS?: number; rideFromPx?: number };
+type Rider = { slideS?: number; staggerS?: number; dockS?: number; dockStaggerS?: number; rideFromPx?: number };
 
 const RIDER = `
 const host = document.getElementById("stage");
@@ -244,17 +248,14 @@ export function twoTapPanel(dir: string, secondTapMs: number): string {
 /** The rules that wait for the page to stop (and `span`, which says how far the rules read). */
 export const REST_RULES = ["loopStopsAtRest", "pausesOffScreen", "resumes"];
 
-/** The failure lines of `file`'s whole kind gate that belong to the rest rules and `span`. */
-export async function restLines(file: string): Promise<string[]> {
-  const v = await kindGate(file);
-  return v.failures.filter((f) => [...REST_RULES, "span"].includes(f.slice(0, f.indexOf(":"))));
-}
+/** The failure lines of the rest rules and `span` on `file`, as the kind gate runs them. */
+export const restLines = (file: string): Promise<string[]> => linesOf(file, ...REST_RULES, "span");
 
 /**
  * The named rules run on `file` as the gate runs them (its input, its span), without the audit and the other rules, and
  * the page held open between runs: `run(names)` gives their failure lines. Close it with `close()`.
  */
-export async function rulesOn(file: string) {
+async function rulesOn(file: string) {
   const kind = /name="motion-kit-kind" content="([a-z]+)"/.exec(readFileSync(file, "utf8"))?.[1] ?? "choreo";
   const { input, spanMs } = await pageInput(file);
   const ctx: RuleContext = { kind: kind as KindName, input, cuts: [], spanMs, causes: causesOf(input), notes: [] };
@@ -263,15 +264,26 @@ export async function rulesOn(file: string) {
   return {
     ctx,
     async run(names: string[]): Promise<string[]> {
-      const out: string[] = [];
+      const checks: Record<string, Check> = {};
       for (const name of names) {
         const rule = [...ALL_RULES, ...rules].find((r) => r.name === name);
-        out.push(...(rule ? await rule.check(page, ctx) : [`${name}: the ${kind} gate has no such rule`]));
+        checks[name] = rule ? checkOf(rule, page, ctx) : () => [`${name}: the ${kind} gate has no such rule`];
       }
-      return out;
+      return (await runChecks(checks)).failures;
     },
     close: () => page.close(),
   };
+}
+
+/** `rule` run 10 times on `file`, 5 at once, each of the 5 on its own held page: the lines of each run. */
+export async function tenRuns(file: string, rule: string): Promise<string[][]> {
+  const held = await Promise.all(Array.from({ length: 5 }, () => rulesOn(file)));
+  try {
+    const first = await Promise.all(held.map((on) => on.run([rule])));
+    return [...first, ...(await Promise.all(held.map((on) => on.run([rule]))))];
+  } finally {
+    await Promise.all(held.map((on) => on.close()));
+  }
 }
 
 /** The failure lines of the named rules on `file`, run once (rulesOn). */

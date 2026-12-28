@@ -11,8 +11,6 @@ export interface MomentContext {
   /** false, or the move's reduced-motion fallback. */
   reduced: false | "instant" | "fade";
   reducedFade: number;
-  /** Lab-only candidate feels: the Move moment fades out, jumps and fades back instead of traveling. */
-  fadeTravel: boolean;
 }
 
 export interface Moment {

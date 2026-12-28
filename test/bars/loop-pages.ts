@@ -8,9 +8,9 @@ import path from "node:path";
  * the lead-in ends, the page holds the loop's first state.
  */
 
-export const LOOPS_JS = path.resolve(import.meta.dirname, "../fixtures/gate-pages/kinds/loops/loops.js");
+const LOOPS_JS = path.resolve(import.meta.dirname, "../fixtures/gate-pages/kinds/loops/loops.js");
 
-export type LoopShape =
+type LoopShape =
   | "loader" | "relay" | "breath" | "badge" | "tick" | "blink" | "swing" | "spin" | "shimmer" | "hops2" | "noisySwing"
   | "ballDrop" | "antic" | "linearHold" | "marquee" | "marqueeSlow" | "marqueeFast" | "marqueeRamp" | "entranceBlank" | "entranceDrift10" | "entranceDrift30" | "sineBreath" | "fadeInGlow"
   | "bounce" | "overcap" | "springOnce" | "pops" | "drift" | "shimmerOver" | "lateSpring" | "latePop" | "lateSettle" | "latePopLoop" | "reducedLate"
@@ -18,7 +18,7 @@ export type LoopShape =
   | "bobJitter" | "breathJitter" | "marqueeEase1" | "bobSinks" | "pulseGrows" | "shimmerFades"
   | "floatSines" | "floatNoise" | "windSway" | "floatSlow" | "slowCloud" | "easeIntoDrift"
   | "springIntoFloat" | "springIntoWind" | "floatThenSettle" | "springIntoCreep" | "easeIntoDriftPulse"
-  | "creepPauseDriftPulse" | "stutterIntoDrift";
+  | "creepPauseDriftPulse" | "stutterIntoDrift" | "flashes";
 /** `stillAt`, when set, moves the reduced-motion still moment to that share of the period (0: the start state). */
 export type LoopSpec = { shape: LoopShape; periodS: number; leadS: number; stillAt?: number };
 
@@ -55,6 +55,14 @@ const SHAPES: Record<LoopShape, { units: Record<string, string>; motion: string;
       const sy = ph >= pre ? 1 - (1 - MOTION.squash) * eis((ph - pre) / (P - pre)) : t < P ? 1 : 1 - (1 - MOTION.squash) * (1 - spr(ph, w, MOTION.zeta, end));
       return { y, sy };`,
     stillAt: 0.5,
+  },
+  // Three slow flashes, each larger, a period apart, then rest for good: starts that come evenly and stop are no loop.
+  flashes: {
+    units: { s: "scale" },
+    motion: "rises: [0.1, 0.2, 0.3], flashS: 0.6",
+    body: `const k = Math.floor(t / MOTION.periodS), ph = t - k * MOTION.periodS;
+      return { s: 1 + (k < MOTION.rises.length && ph < MOTION.flashS ? MOTION.rises[k] * Math.sin((Math.PI * ph) / MOTION.flashS) ** 2 : 0) };`,
+    stillAt: 0,
   },
   // A breath that is a plain sine, 1 + A sin(2 pi t / P): its peaks sit off the frame grid at most periods.
   sineBreath: {

@@ -1,4 +1,5 @@
 import type { Frame } from "./harness.ts";
+import { FRAME_MS } from "./numbers.ts";
 import { FOLLOW_PX, goneIn, ownChange, stepParts, type Box, type BoxChange, type Explained, type Slopes } from "./objects.ts";
 import { HOLD_MS, HOLD_RATIO, REST_FRAMES, REST_MS, series } from "./series.ts";
 
@@ -21,7 +22,7 @@ export type Pose = { start: number; frames: number; value: number };
  * A run is a rest when it holds at least this many times the typical run beside it... 3, not 2: mixed timing puts
  * threes (7 and 8 frames) next to ones at 24 (2 and 3 frames), and those slow drawings are not stops.
  */
-export const REST_RATIO = 3;
+const REST_RATIO = 3;
 /** ...read as the lower median of up to this many runs on each side. */
 const NEIGHBOURS = 3;
 
@@ -84,9 +85,6 @@ export function poseLine(v: number[], eps: number): number[] {
   return v.map((x, i) => lineAt(ps, rests, i) ?? x);
 }
 
-/** The 1/60 s grid the frames sit on, in ms. */
-const GRID_MS = 1000 / 60;
-
 /** The lower median length of poses `side`, or 0 for none. */
 const typical = (side: Pose[]) => {
   const f = side.map((p) => p.frames).sort((a, b) => a - b);
@@ -103,21 +101,21 @@ const typical = (side: Pose[]) => {
  */
 export function heldPoses(ps: Pose[], cutSides = false): boolean[] {
   const veto = (p: Pose, side: Pose[]) => (cutSides ? side.length >= NEIGHBOURS : true) && p.frames < HOLD_RATIO * typical(side);
-  return ps.map((p, k) => p.frames * GRID_MS >= HOLD_MS - 1e-6 && !veto(p, ps.slice(Math.max(0, k - NEIGHBOURS), k)) && !veto(p, ps.slice(k + 1, k + 1 + NEIGHBOURS)));
+  return ps.map((p, k) => p.frames * FRAME_MS >= HOLD_MS - 1e-6 && !veto(p, ps.slice(Math.max(0, k - NEIGHBOURS), k)) && !veto(p, ps.slice(k + 1, k + 1 + NEIGHBOURS)));
 }
 /** A run of drawing steps is a spike when each moves more than this many times as fast as the steps just outside it... */
 export const SPIKE_RATIO = 3;
 /** ...and the run is at least this many object lengths in all. */
 export const SPIKE_MIN = 0.25;
 /** A step of more than this many object lengths is a teleport between two rests, and so is an excursion this long. */
-export const TELEPORT_LENGTHS = 1;
+const TELEPORT_LENGTHS = 1;
 /** A step goes out and back when the next step takes it at least this share of the way back. */
-export const OUT_AND_BACK = 0.5;
+const OUT_AND_BACK = 0.5;
 /**
  * A look value (opacity, an angle, a ratio) leaves its object's box as it is, so its steps are measured in its own
  * unit: a change of this much counts as one object length. A value in `index` (a sprite frame, a count) never pops.
  */
-export const LOOK_LINE: Record<string, number> = { opacity: 0.25, deg: 15, ratio: 0.25 };
+const LOOK_LINE: Record<string, number> = { opacity: 0.25, deg: 15, ratio: 0.25 };
 
 /**
  * One drawing of a stepped value: a pose, wholly drawn or wholly gone (`gone`, by goneIn), with its object's box and
@@ -173,7 +171,7 @@ export function drawingsOf(frames: Frame[], name: string, object: string | null,
     while (end < runs.length && runs[end]!.gone) end++;
     const n = runs.slice(k, end).reduce((t, r) => t + r.frames, 0);
     const after = runs[end];
-    const bridged = before !== undefined && !before.gone && after !== undefined && n * GRID_MS < HOLD_MS - 1e-6 && !pastEdge(runs[k]!.start - 1) && !pastEdge(after.start);
+    const bridged = before !== undefined && !before.gone && after !== undefined && n * FRAME_MS < HOLD_MS - 1e-6 && !pastEdge(runs[k]!.start - 1) && !pastEdge(after.start);
     if (bridged) before.frames += n;
     else out.push(...runs.slice(k, end).map((r) => ({ ...r })));
     k = end;
@@ -193,7 +191,7 @@ export function drawingsOf(frames: Frame[], name: string, object: string | null,
  */
 export function isRestDrawing(ds: Drawing[], i: number, lastFrame: number): boolean {
   const d = ds[i]!;
-  return d.frames * GRID_MS >= REST_MS - 1e-6 || d.start === 0 || d.start + d.frames - 1 >= lastFrame;
+  return d.frames * FRAME_MS >= REST_MS - 1e-6 || d.start === 0 || d.start + d.frames - 1 >= lastFrame;
 }
 
 /**
@@ -202,7 +200,7 @@ export function isRestDrawing(ds: Drawing[], i: number, lastFrame: number): bool
  * `speedPos` the centre move in px, and `speedLook` the look change in its own unit, each per ms of the time the step
  * takes.
  */
-export type StepMeasure = { position: number; size: number; look: number; speedPos: number; speedLook: number };
+type StepMeasure = { position: number; size: number; look: number; speedPos: number; speedLook: number };
 
 /**
  * What stepMeasure needs from outside the two drawings: `shifted`, the object's fit was scroll-shifted (ObjectFit
@@ -212,7 +210,7 @@ export type StepMeasure = { position: number; size: number; look: number; speedP
  * from a's `endFrame` to b's `start` (explainedBy), which a step with no slopes takes off. Other units ignore
  * `ratioLook`.
  */
-export type StepContext = { shifted: boolean; heldBefore: boolean; ratioLook: boolean; explained: BoxChange };
+type StepContext = { shifted: boolean; heldBefore: boolean; ratioLook: boolean; explained: BoxChange };
 
 /**
  * A box change in centre x, centre y, width and height (ownChange) that leaves each of the box's four numbers (x, y, w,
@@ -262,7 +260,7 @@ export function stepMeasure(a: Drawing, b: Drawing, unit: string | undefined, sl
   let dv = b.value - a.value;
   if (unit === "index" || a.gone || b.gone || !Number.isFinite(dv)) return NO_STEP;
   if (unit === "deg") dv = (((dv % 360) + 540) % 360) - 180;
-  const ms = (how.heldBefore ? b.frames : a.frames) * GRID_MS;
+  const ms = (how.heldBefore ? b.frames : a.frames) * FRAME_MS;
   const dScroll = how.shifted ? b.scroll - a.endScroll : 0;
   const boxes = a.endBox && b.box ? ([a.endBox, b.box] as const) : null;
   const fin = (x: number) => (Number.isFinite(x) ? x : 0);
@@ -363,12 +361,12 @@ type Found = { pop: StepPop; next: number };
 function teleportAt(s: Steps, rest: boolean[], strict: boolean[], j: number): Found | null {
   // The read's first drawing, a rest because the page opens on it, ends a move at a rest only: a loop read from
   // mid-motion opens on a drawing whose motion runs on into the cycle's own holds.
-  const opens = j - 1 === 0 && s.ds[0]!.start === 0 && s.ds[0]!.frames * GRID_MS < REST_MS - 1e-6;
+  const opens = j - 1 === 0 && s.ds[0]!.start === 0 && s.ds[0]!.frames * FRAME_MS < REST_MS - 1e-6;
   const stop = (k: number) => rest[k]! || (!opens && strict[k]!);
   if (!stop(j - 1)) return null;
   for (let b = j; b < s.ds.length && b <= j + 2; b++) {
     if (!stop(b)) {
-      if (s.ds[b]!.frames * GRID_MS >= HOLD_MS - 1e-6) return null;
+      if (s.ds[b]!.frames * FRAME_MS >= HOLD_MS - 1e-6) return null;
       continue;
     }
     let top = j;
@@ -410,7 +408,7 @@ function offsetsFrom(s: Steps, from: number, to: number[]): number[] | null {
  */
 function excursionAt(s: Steps, j: number): Found | null {
   const { ds, m } = s;
-  if (!s.judged(j) || !s.judged(j + 1) || ds[j]!.frames * GRID_MS >= HOLD_MS - 1e-6) return null;
+  if (!s.judged(j) || !s.judged(j + 1) || ds[j]!.frames * FRAME_MS >= HOLD_MS - 1e-6) return null;
   const L = m[j]!.position;
   if (!(L >= SPIKE_MIN * (1 - EPS))) return null;
   const off = offsetsFrom(s, j - 1, [j, j + 1]);

@@ -3,10 +3,10 @@ import path from "node:path";
 import type { BarJson } from "../core/bar.ts";
 import { checkTrace, EVENT_MS, type TraceJson } from "../core/trace.ts";
 import type { KindName } from "../core/types.ts";
-import { extentsOf } from "./extents.ts";
 import { openPage, type Frame, type GatePage } from "./harness.ts";
-import { checkedExtents, reducedMotion, type RuleContext } from "./kind-gate.ts";
-import { emptySelector, missingChannel, noHook, realClockGap, suddenJumps, zeroFrames } from "./self-checks.ts";
+import { round } from "./numbers.ts";
+import { reducedFrames, type RuleContext } from "./kind-gate.ts";
+import { emptySelector, missingChannel, noHook, clockGapRun, suddenJumps, zeroFrames } from "./self-checks.ts";
 import { driveInput } from "./synthetic-input.ts";
 import { runChecks, type Check, type Verdict } from "./verdict.ts";
 
@@ -24,7 +24,6 @@ import { runChecks, type Check, type Verdict } from "./verdict.ts";
 export { checkTrace, EVENT_MS, TRACE_FPS, toleranceFor, type TraceChannel, type TraceJson } from "../core/trace.ts";
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const round = (n: number) => Math.round(n * 1000) / 1000;
 
 function readJson(file: string): { value?: unknown; problem?: string } {
   const name = path.basename(file);
@@ -106,9 +105,9 @@ async function coverage(page: GatePage, covered: string[]): Promise<string[]> {
 /**
  * Runs Gate A on the bar folder `dir` (it reads `index.html`, `bar.json` and `trace.json`). A
  * bar.json or trace.json that is missing, does not parse or cannot be played fails at once,
- * without opening the page.
+ * without opening the page. `untilFailed` stops it at the first check that fails (runChecks).
  */
-export async function barGate(dir: string): Promise<Verdict> {
+export async function barGate(dir: string, options: { untilFailed?: boolean } = {}): Promise<Verdict> {
   const file = path.join(dir, "index.html");
   const barRead = readJson(path.join(dir, "bar.json"));
   const traceRead = readJson(path.join(dir, "trace.json"));
@@ -130,11 +129,11 @@ export async function barGate(dir: string): Promise<Verdict> {
   const reads = trace.channels.map((c) => c.read);
   const selectors = [...new Set(trace.channels.flatMap((c) => c.selectors))];
   // reducedMotion reads the trace's whole span, not the kind gate's 3 s: a bar's input may start late.
-  const stepped = trace.stepped ?? [];
-  const ctx: RuleContext = { kind: bar.kinds[0] as KindName, input, cuts, spanMs, stepped, tweens: trace.tweens ?? [], extents: extentsOf(trace) };
+  const [stepped, measured] = [trace.stepped ?? [], trace.measured ?? []];
+  const ctx: RuleContext = { kind: bar.kinds[0] as KindName, input, cuts, spanMs, stepped, tweens: trace.tweens ?? [] };
 
   let opened: Promise<GatePage> | undefined;
-  const page = () => (opened ??= openPage(file, input ? { input: input.samples } : {}));
+  const page = () => (opened ??= openPage(file, { coverage: true, ...(input ? { input: input.samples } : {}) }));
   // One span of seek frames for zeroFrames, missingChannel and coverage; suddenJumps uses the same span.
   let span: Promise<Frame[]> | undefined;
   const spanFrames = async () => (span ??= (await page()).frames(0, spanMs));
@@ -149,18 +148,24 @@ export async function barGate(dir: string): Promise<Verdict> {
     events: async () => compareEvents(await page(), trace, spanMs),
     // The page reads raw: the trace and events compare the drawings the original held, and suddenJumps judges a
     // stepped value at its drawing rate.
-    suddenJumps: async () => suddenJumps(await page(), reads, cuts, spanMs, input, stepped, ctx.kind === "scroll", [], undefined, await checkedExtents(await page(), ctx)),
+    suddenJumps: async () => suddenJumps(await page(), reads.filter((n) => !measured.includes(n)), cuts, spanMs, input, stepped, ctx.kind === "scroll"),
     coverage: async () => {
       await spanFrames();
       return coverage(await page(), [...selectors, ...(bar.cover ?? [])]);
     },
     // The live run plays the input as Gate B does: pointer samples as they are, scroll samples as wheel ticks. Setting
     // the scroll position would skip a page that smooths the wheel itself, and its live loop would never run.
-    realClockGap: async () => realClockGap(await page(), { spanMs, ...(input ? { input, drive: (live: GatePage) => driveInput(live, input) } : {}) }),
-    reducedMotion: async () => reducedMotion.check(await page(), ctx),
+    realClockGap: async () => clockGapRun(await page(), { spanMs, ...(input ? { input, drive: (live: GatePage) => driveInput(live, input) } : {}) }),
+    // The live page under reduced motion is Gate B's.
+    reducedMotion: async () => {
+      // A measured value is judged by the trace alone, so this rule reads a page without it.
+      if (measured.length === 0) return (await reducedFrames(await page(), ctx)).lines;
+      const judged = await openPage(file, { ...(input ? { input: input.samples } : {}), measured });
+      return (await reducedFrames(judged, ctx).finally(() => judged.close())).lines;
+    },
   };
   try {
-    return await runChecks(checks);
+    return await runChecks(checks, options);
   } finally {
     if (opened) await opened.then((p) => p.close()).catch(() => undefined);
   }

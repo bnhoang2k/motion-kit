@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="motion-kit-bar" content="zz-f-const"><title>f-const</title>
+<style>html{background:#fff}body{margin:0}.b{position:fixed;left:0;top:0;width:40px;height:40px;border-radius:8px;background:#333}</style></head><body>
+<script>
+// f-const
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const easeOut = (p) => 1 - (1 - p) ** 3;
+const at = (g, t) => (t >= g.t0 + g.dur ? g.to : t <= g.t0 ? g.from : g.from + (g.to - g.from) * easeOut((t - g.t0) / g.dur));
+const still = (v) => ({ from: v, to: v, t0: 0, dur: 0 });
+const playing = (g, t) => t < g.t0 + g.dur;
+const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
+
+const MOTION = { period: 2, jump: 200, maxStepS: 0.05 };
+const UNITS = { still: "px", top: "px" };
+const init = () => ({ T: 0 });
+const step = (S, h) => { if (!reduced) S.T += h; };
+const dots = (S) => [[600, 200 + (S.T % MOTION.period < 1 ? 0 : MOTION.jump)]];
+const vals = (S) => ({ still: 0, top: dots(S)[0][1] });
+const busy = () => !reduced;
+
+const seekMode = new URLSearchParams(location.search).has("seek");
+const hand = { down: false, x: 0, y: 0, presses: 0 };
+let S;
+function reset() { S = init(reduced); S.t = 0; S.wasDown = false; S.presses = 0; }
+function inputAt(ms) {
+  if (!seekMode) return { ...hand, scroll: window.scrollY };
+  const s = window.__input || [];
+  let p = null;
+  for (const q of s) if (q[0] <= ms + 1e-6) p = q;
+  if (!p) return { down: false, x: 0, y: 0, scroll: 0 };
+  return { down: p[3] !== 0 && ms <= s[s.length - 1][0] + 1e-6, x: p[1], y: p[2], scroll: p[1] };
+}
+function adv(h) {
+  const end = S.t + h, p = inputAt(end * 1000);
+  p.press = seekMode ? p.down && !S.wasDown : hand.presses > S.presses;
+  p.lift = !p.down && S.wasDown;
+  if (!seekMode) S.presses = hand.presses;
+  S.wasDown = p.down;
+  step(S, h, p, end);
+  S.t = end;
+}
+const els = {};
+function draw() {
+  const ds = dots(S);
+  ds.forEach((d, i) => {
+    if (!els[i]) { els[i] = document.createElement("div"); els[i].className = "b"; document.body.appendChild(els[i]); }
+    els[i].style.transform = "translate(" + d[0] + "px," + d[1] + "px) scale(" + (d[3] ?? 1) + ")";
+    els[i].style.opacity = String(d[2] ?? 1);
+  });
+}
+window.__seek = (ms) => {
+  reset();
+  const n = Math.floor((ms * 60) / 1000 + 1e-6);
+  for (let i = 0; i < n; i++) adv(1 / 60);
+  const rest = ms / 1000 - n / 60;
+  if (rest > 1e-9) adv(rest);
+  draw();
+};
+window.__state = () => ({ values: vals(S), events: {}, units: UNITS });
+reset(); draw();
+if (!seekMode) {
+  let last = null, raf = 0, onScreen = true;
+  const on = () => !document.hidden && onScreen;
+  const frame = (now) => {
+    const h = last === null ? 0 : Math.min((now - last) / 1000, MOTION.maxStepS);
+    last = now; adv(h); draw();
+    raf = on() && busy(S) ? requestAnimationFrame(frame) : 0;
+    if (!raf) last = null;
+  };
+  const wake = () => { if (!raf && on()) raf = requestAnimationFrame(frame); };
+  addEventListener("pointerdown", (e) => { hand.down = true; hand.x = e.clientX; hand.y = e.clientY; hand.presses++; wake(); });
+  addEventListener("pointermove", (e) => { hand.x = e.clientX; hand.y = e.clientY; if (hand.down) wake(); });
+  addEventListener("pointerup", () => { hand.down = false; wake(); });
+  addEventListener("scroll", wake);
+  document.addEventListener("visibilitychange", wake);
+  wake();
+}
+</script></body></html>

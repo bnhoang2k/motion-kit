@@ -3,7 +3,7 @@
 Follow these steps for any animation in this project. Never pick a duration, easing or bounce by
 guessing. Read it from motion-kit.
 
-Some code names are older than the words in this file and change in the next version: a preset
+Some code names differ from the words in this file: a preset
 is `feel`, a setting is `knob`, a reference example is a bar (`bars/`), and a type of continuous
 motion is a `kind` (`kinds/`).
 
@@ -45,14 +45,18 @@ examples at all, and then the index says so.
   audit: move every motion number into `MOTION` or the `KNOBS` block. If you keep the example's
   tag by mistake, the gate still runs the full audit, and prints a `note:` line that says why.
 - **Build:** nothing fits. Use only the rules and default settings for that type of continuous
-  motion: read `node_modules/motion-kit/kinds/<kind>/rules.md`, `dial-set.json` and `dials.json`. Then tell the
+  motion: read `node_modules/motion-kit/kinds/rules.md` (the rules for every page), then `rules.md`, `dial-set.json` and
+  `dials.json` in `node_modules/motion-kit/kinds/<kind>/`. `<kind>` is `idle` (a loop while nothing happens), `live`
+  (follows a pointer), `scroll` (follows the scroll), `choreo` (pieces that move in sequence after one tap, scroll or
+  load) or `sim` (bodies that move by physics after one). `choreo` and `sim` have rules but no settings block yet. Then tell the
   person you are building for that no reference example covers this moment.
 
 ## 5. Use the numbers, not literals
 
 - Short transitions (tap feedback, enter, exit, layout move, attention, celebrate): call
   `transition(cfg, feel, move, { byTouch })` from `motion-kit/motion`, or `tx(...)` from
-  `motion-kit` for other engines. `feel` names the preset and `move` the transition. Set
+  `motion-kit` for other engines. `feel` names the preset and `move` the transition. The kit
+  ships one preset, `default`; use it unless the project's `motion.json` adds its own. Set
   `byTouch: true` only when a person caused the motion: only those bounce.
 - Continuous motion (`live`: pointer-follow, drag and release; `idle`: idle loop; `scroll`:
   scroll-linked): run `motion-kit knobs <kind>` and paste the block it prints into the page exactly

@@ -1,8 +1,5 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { openPage } from "../../src/gate/harness.ts";
-import { ALL_RULES, type KindRule } from "../../src/gate/kind-gate.ts";
-import { beatContext } from "./beat-pages.ts";
 
 /**
  * A live or scroll page whose strip drifts at one steady speed forever while nobody touches it, as a marquee does. It
@@ -135,25 +132,4 @@ if (!seekMode) {
 `,
   );
   return file;
-}
-
-/**
- * The rules named by `names`, run on a drift page: the shared rules (ALL_RULES) and the page's own kind's `rules`, with
- * the kind's synthetic input. Each rule's lines, in the order the names come.
- */
-export async function driftRulesOn(dir: string, b: Drift, names: string[]): Promise<string[]> {
-  const kind = b.kind ?? "live";
-  const { rules } = (await import(`../../kinds/${kind}/gate.ts`)) as { rules: KindRule[] };
-  const ctx = beatContext(kind);
-  const p = await openPage(driftPage(dir, b), { input: ctx.input!.samples });
-  try {
-    const out: string[] = [];
-    for (const name of names) {
-      const rule = [...ALL_RULES, ...rules].find((r) => r.name === name);
-      out.push(...(rule ? await rule.check(p, ctx) : [`${name}: the ${kind} gate has no such rule`]));
-    }
-    return out;
-  } finally {
-    await p.close();
-  }
 }

@@ -1,5 +1,6 @@
 import { TOLERANCE_FLOORS } from "../core/trace.ts";
 import type { Frame } from "./harness.ts";
+import { median } from "./numbers.ts";
 
 /** A value that holds still for this many frame steps is at rest. */
 export const REST_FRAMES = 3;
@@ -22,9 +23,21 @@ export function valueNames(frames: Frame[]): string[] {
   return [...new Set(frames.flatMap((f) => Object.keys(f.values)))];
 }
 
+/** What `values` holds under `name`, but for what every object has (`constructor`): undefined when it lacks the value. */
+export const valueIn = (values: Record<string, number>, name: string): number | undefined => (Object.hasOwn(values, name) ? values[name] : undefined);
+
 /** A value's series over the frames; NaN where a frame lacks it. */
 export function series(frames: Frame[], name: string): number[] {
-  return frames.map((f) => (Object.hasOwn(f.values, name) ? f.values[name]! : Number.NaN));
+  return frames.map((f) => valueIn(f.values, name) ?? Number.NaN);
+}
+
+/** The first frame, from the one where `name` appears on, that lacks it or holds no finite number for it; "never" when no frame holds it; null when none is bad. */
+export function badFrame(frames: Frame[], name: string): { frame: number; ms: number; is: string } | "never" | null {
+  const at = frames.map((f) => valueIn(f.values, name));
+  const first = at.findIndex((v) => v !== undefined);
+  if (first < 0) return "never";
+  const bad = at.findIndex((v, i) => i >= first && !Number.isFinite(v));
+  return bad < 0 ? null : { frame: bad, ms: frames[bad]!.ms, is: at[bad] === undefined ? "missing" : String(at[bad]) };
 }
 
 export function rangeOf(vs: number[]): number {
@@ -48,6 +61,12 @@ export const stillEps = (range: number) => Math.max(1e-9, 1e-4 * range);
 export const unitFloor = (unit: string | undefined, range: number): number =>
   unit !== undefined && Object.hasOwn(TOLERANCE_FLOORS, unit) ? TOLERANCE_FLOORS[unit]! : 0.01 * range;
 
+/** Whether the series `vs` of a value in `unit` moves at all: further than its unit's floor, or than rounding noise for a unit with none. */
+export function moves(vs: number[], unit: string | undefined): boolean {
+  const known = unit !== undefined && Object.hasOwn(TOLERANCE_FLOORS, unit);
+  return rangeOf(vs) > (known ? TOLERANCE_FLOORS[unit]! : 1e-9 * vs.reduce((most, v) => (Number.isFinite(v) ? Math.max(most, Math.abs(v)) : most), 1));
+}
+
 /** The still tolerance of a value's series: stillEps of its robustRange, so one wild frame cannot set it. */
 export const stillTol = (vs: number[]) => stillEps(robustRange(vs));
 
@@ -65,16 +84,16 @@ export function lastMoveMs(frames: Frame[], ignore: Set<string> = new Set()): nu
 }
 
 /** A value moves at one steady speed when its frame steps over this long, at the end of the frames read, are all alike. */
-export const STEADY_MS = 500;
+const STEADY_MS = 500;
 /** ...alike meaning each within this share of the median step (or stillEps of the window's own range, when that is larger). */
 export const STEADY_SHARE = 0.01;
 
 /**
  * The frame step of a value that moves at one steady speed (a marquee, a strip that drifts), or null when it does not:
  * every step over the last STEADY_MS of `frames` is within `max(stillEps(window range), STEADY_SHARE of the median step)`
- * of the median step, and the median is above stillEps of the value's range over all the frames. The steadiness is
+ * of the median step, and the median is above stillEps of the window's range. Both are
  * judged on the window alone, so a value that slows down (a long tail of a big move) is no steady speed however large
- * its whole-series range is: a lead-in move, a hand that holds the value, or an ease back to the drift does not matter,
+ * its whole-series range is, and a slow marquee is one however far its entrance took it: a lead-in move, a hand that holds the value, or an ease back to the drift does not matter,
  * only the end does. With `sinceMs`, the window starts there when that is earlier than the last STEADY_MS: the value must
  * hold its speed from `sinceMs` to the end of the frames. Frames that do not cover STEADY_MS, or a frame in the window
  * without the value, give null.
@@ -87,11 +106,10 @@ export function steadyStep(frames: Frame[], name: string, sinceMs?: number): num
   const window = v.slice(from);
   const steps = window.slice(1).map((x, i) => x - window[i]!);
   if (steps.length === 0 || !steps.every(Number.isFinite)) return null;
-  const sorted = [...steps].sort((a, b) => a - b);
-  const median = sorted.length % 2 === 1 ? sorted[(sorted.length - 1) / 2]! : (sorted[sorted.length / 2 - 1]! + sorted[sorted.length / 2]!) / 2;
-  if (!(Math.abs(median) > stillEps(rangeOf(v)))) return null;
-  const tol = Math.max(stillEps(rangeOf(window)), STEADY_SHARE * Math.abs(median));
-  return steps.every((d) => Math.abs(d - median) <= tol) ? Math.abs(median) : null;
+  const step = median(steps);
+  if (!(Math.abs(step) > stillEps(rangeOf(window)))) return null;
+  const tol = Math.max(stillEps(rangeOf(window)), STEADY_SHARE * Math.abs(step));
+  return steps.every((d) => Math.abs(d - step) <= tol) ? Math.abs(step) : null;
 }
 
 /**

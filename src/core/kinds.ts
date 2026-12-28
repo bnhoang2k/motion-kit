@@ -1,3 +1,4 @@
+import { show } from "./guards.ts";
 import type { KindName, KnobShape } from "./types.ts";
 
 export const KINDS = ["live", "idle", "scroll", "choreo", "sim"] as const satisfies readonly KindName[];
@@ -10,7 +11,6 @@ export const KNOB_FIELDS: Record<string, { shape: KnobShape; unit: "s" | "s,rati
   "scroll.maxStep": { shape: "number", unit: "s" },
 };
 
-const show = (v: unknown): string => (typeof v === "number" ? String(v) : JSON.stringify(v));
 const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
 
 /**

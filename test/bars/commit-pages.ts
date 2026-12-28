@@ -10,7 +10,7 @@ const PAGES = path.resolve(import.meta.dirname, "../fixtures/gate-pages/kinds");
  * rest, then runs right on its own, at its own speed, to the viewport's edge, and is gone there. The hand keeps going
  * at 500 px/s and lets go `liftMs` after the dot is gone.
  */
-export const HAND_PX_S = 500;
+const HAND_PX_S = 500;
 const COMMIT_PX = 200;
 const EXIT_PX = 660;
 /** Where the stay and vanish faults stop the dot: this far past the commit. */

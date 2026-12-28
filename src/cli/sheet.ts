@@ -3,7 +3,7 @@ import { timeLabel, type FrameSheet, type SheetOptions } from "../gate/sheet.ts"
 import { chromiumReady, closeHarness, firstLine, playwrightInstall } from "./playwright.ts";
 import type { CliIo, GateDeps } from "./run.ts";
 
-export const SHEET_SAMPLES = { default: 8, min: 2, max: 24 } as const;
+const SHEET_SAMPLES = { default: 8, min: 2, max: 24 } as const;
 
 /** Parses `--samples`: a whole number from 2 to 24. Throws a usage line otherwise. */
 export function parseSamples(raw: string | undefined): number {
@@ -16,7 +16,7 @@ export function parseSamples(raw: string | undefined): number {
 }
 
 /** The latest `--to`: each seek replays the page from 0, so a far time is slow. */
-export const SHEET_MAX_TO_MS = 60_000;
+const SHEET_MAX_TO_MS = 60_000;
 
 /** Parses `--to`: the last frame's time in ms, above 0 and at most 60 s. Throws a usage line otherwise. */
 export function parseTo(raw: string | undefined): number | undefined {

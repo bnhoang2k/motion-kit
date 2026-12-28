@@ -1,5 +1,7 @@
+import { cutAt, cutFrame } from "./cuts.ts";
 import type { Page } from "playwright";
-import { FRAME_MS, type Frame, type GatePage } from "./harness.ts";
+import type { Frame, GatePage } from "./harness.ts";
+import { FRAME_MS, round } from "./numbers.ts";
 import type { RuleContext } from "./kind-gate.ts";
 import { AMBIENT_SHARE, areaIn, goneIn, haloOf, isGone, objectOf, type Box, type ObjectRecord } from "./objects.ts";
 import { DIFF_PIXELS } from "./pixel-diff.ts";
@@ -19,25 +21,25 @@ export const DRAWN_EVEN = 8;
 /** At most this many of the event pairs are stepped drawing boundaries. */
 export const DRAWN_BOUNDARIES = 16;
 /** A pixel changes when one of its channels moves by more than this, of 255. */
-export const DRAWN_TOL = 8;
+const DRAWN_TOL = 8;
 /**
  * Inside a changing solid object's own box (unpadded, in either frame), a pixel changes for the ghost test when one of
  * its channels moves by more than this, of 255: a faint or fading object still shows its change.
  */
-export const DRAWN_SOFT_TOL = 2;
+const DRAWN_SOFT_TOL = 2;
 /**
  * A pair fails when more than this share of its changed pixels, or more than DRAWN_STRAY_PX of them, are covered by no
  * object.
  */
-export const DRAWN_STRAY = 0.01;
-export const DRAWN_STRAY_PX = 64;
+const DRAWN_STRAY = 0.01;
+const DRAWN_STRAY_PX = 64;
 /** A box moves when its centre, width or height changes by more than this, in CSS px. */
-export const DRAWN_MOVE_PX = 2;
+const DRAWN_MOVE_PX = 2;
 /**
  * A box that moves DRAWN_MOVE_PX or less per frame is compared with the first later frame, up to this many on, where
  * it has moved more.
  */
-export const DRAWN_SLOW_FRAMES = 30;
+const DRAWN_SLOW_FRAMES = 30;
 /** A box number that changes by more than this, in CSS px, changes its object. */
 const CHANGE_PX = 0.01;
 /**
@@ -45,31 +47,31 @@ const CHANGE_PX = 0.01;
  * cells of this many by this many px, a cell is on when one of its pixels changed, and on cells join when the cells
  * around them (one cell out, diagonals too) touch.
  */
-export const CLUSTER_CELL = 4;
+const CLUSTER_CELL = 4;
 /**
  * A cluster is compact when its on cells fill at least this share of their bounding box and that box covers less than
  * CLUSTER_SHARE of the viewport: a spot, not the background's own change.
  */
-export const CLUSTER_FILL = 0.25;
-export const CLUSTER_SHARE = 0.25;
+const CLUSTER_FILL = 0.25;
+const CLUSTER_SHARE = 0.25;
 /** A pair with this many clusters or more changes its background in many patches: none of them is stray. */
-export const CLUSTER_MANY = 3;
+const CLUSTER_MANY = 3;
 /**
  * Tightness: the changed pixels an object alone holds reach an edge of its box, clipped to the viewport, when they come
  * within this share of what they span inside that box along the edge's axis (across for left and right, down for top
  * and bottom), plus TIGHT_PX, of it. Ink past an edge (a halo's) reaches it.
  */
-export const TIGHT_SIDE = 0.25;
+const TIGHT_SIDE = 0.25;
 /** ...plus this many px, for the rounding of a box's edges to pixels. */
-export const TIGHT_PX = 1;
+const TIGHT_PX = 1;
 /**
  * A listed cut is a scene change when it changes more than this share of the viewport... A cut that is not one is a
  * small cut: it passes when it changes something and no more of its changed pixels than DRAWN_STRAY allows lie outside
  * every object, in the cut's pair and in the step into it.
  */
-export const CUT_SHARE = 0.5;
+const CUT_SHARE = 0.5;
 /** ...or more than this many times the most pixels any other pair changes (when any does change). */
-export const CUT_TIMES = 3;
+const CUT_TIMES = 3;
 /**
  * Pages that shoot at once. A screenshot waits for the page's next frame, so shots taken one after another on one page
  * cost a frame or two each; on several pages of one browser they overlap.
@@ -77,17 +79,17 @@ export const CUT_TIMES = 3;
 const DRAWN_PAGES = 4;
 
 /** `[x0, y0, x1, y1]` in CSS px. A pixel belongs to it when the pixel's centre does, edges included. */
-export type Rect = [number, number, number, number];
+type Rect = [number, number, number, number];
 
 /**
  * The pairs `drawnRead` compared: the times of their two frames in ms; the objects whose box moved more than
  * DRAWN_MOVE_PX, went gone or came back between them; and the event the pair was chosen for: "cut", "gone <object>",
  * "back <object>", "slow <object>", "jump <object>" or "drawing <value>", or null for a pair spread evenly.
  */
-export type DrawnPair = { a: number; b: number; moved: string[]; event: string | null };
+type DrawnPair = { a: number; b: number; moved: string[]; event: string | null };
 
 /** What drawnRead reads from the rule context. */
-export type DrawnContext = Pick<RuleContext, "kind" | "spanMs" | "stepped" | "cuts">;
+type DrawnContext = Pick<RuleContext, "kind" | "stepped" | "cuts"> & { spanMs: number };
 
 /** How far a box moves between two frames, in CSS px: its centre, or its width or height if that changes more. */
 const movePx = (a: Box, b: Box) => Math.max(Math.hypot(a[0] + a[2] / 2 - (b[0] + b[2] / 2), a[1] + a[3] / 2 - (b[1] + b[3] / 2)), Math.abs(a[2] - b[2]), Math.abs(a[3] - b[3]));
@@ -105,7 +107,7 @@ function pixelsOf(r: Rect, vw: number, vh: number): Rect | null {
  * Whether every pixel of `r` in a viewport of `vw` by `vh` lies in one of `others`, by pixel centres. True when `r`
  * holds no pixel.
  */
-export function coveredBy(r: Rect, others: Rect[], vw: number, vh: number): boolean {
+function coveredBy(r: Rect, others: Rect[], vw: number, vh: number): boolean {
   const p = pixelsOf(r, vw, vh);
   if (p === null) return true;
   const os = others.map((o) => pixelsOf(o, vw, vh)).filter((o) => o !== null);
@@ -267,25 +269,55 @@ function pairBoxes(a: Frame, b: Frame, objs: Obj[], vw: number, vh: number): { b
  */
 const COUNT = String.raw`async (shots, pairs, boxes, tol, softTol, size, cluster) => {
   const over = (t) => (a, b, o) => Math.abs(a[o] - b[o]) > t || Math.abs(a[o + 1] - b[o + 1]) > t || Math.abs(a[o + 2] - b[o + 2]) > t;
-  const inside = (r, x, y) => x + 0.5 >= r[0] && x + 0.5 <= r[2] && y + 0.5 >= r[1] && y + 0.5 <= r[3];
-  const any = (rs, x, y) => { for (let i = 0; i < rs.length; i++) if (inside(rs[i], x, y)) return true; return false; };
   const [W, H] = size, [cell, fill, share, many] = cluster;
+  // Calls row(from, to) for each row of the pixels whose centre lies inside r, both ends included.
+  const rowsOf = (r, row) => {
+    const x0 = Math.max(0, Math.ceil(r[0] - 0.5)), x1 = Math.min(W - 1, Math.floor(r[2] - 0.5));
+    if (x1 < x0) return;
+    for (let y = Math.max(0, Math.ceil(r[1] - 0.5)), end = Math.min(H - 1, Math.floor(r[3] - 0.5)); y <= end; y++) row(y * W + x0, y * W + x1);
+  };
+  // The changed pixels of the pair at hand, and what covers each pixel: worked out once a pair, not once an object.
+  const marked = new Uint8Array(W * H), cover = new Uint8Array(W * H), taken = new Int32Array(W * H);
+  const AMBIENT = 1, SOLID = 2;
+  let at = -1, take = 0;
+  // Calls each(x, y) for the changed pixels inside one of probe.rects and none of probe.minus, each once.
+  const inProbe = (probe, each) => {
+    take++;
+    for (const r of probe.minus) rowsOf(r, (from, to) => taken.fill(take, from, to + 1));
+    for (const r of probe.rects) rowsOf(r, (from, to) => {
+      for (let i = from; i <= to; i++) if (marked[i] && taken[i] !== take) { taken[i] = take; each(i % W, (i - (i % W)) / W); }
+    });
+  };
+  const start = (k) => {
+    at = k;
+    marked.fill(0);
+    cover.fill(0);
+    for (const r of boxes[k].ambient) rowsOf(r, (from, to) => cover.fill(AMBIENT, from, to + 1));
+    for (const r of boxes[k].solid) rowsOf(r, (from, to) => cover.fill(SOLID, from, to + 1));
+  };
+  const finish = () => {
+    if (at < 0) return;
+    const p = boxes[at], o = out[at];
+    p.probes.forEach((probe, q) => inProbe(probe, () => { o.hits[q]++; }));
+    p.tight.forEach((probe, t) => {
+      const r = o.reach[t];
+      inProbe(probe, (x, y) => { r[0] = Math.min(r[0], x); r[1] = Math.min(r[1], y); r[2] = Math.max(r[2], x); r[3] = Math.max(r[3], y); r[4]++; });
+    });
+  };
   const cw = Math.ceil(W / cell), ch = Math.ceil(H / cell);
   const out = boxes.map((p) => ({ changed: 0, stray: 0, hits: p.probes.map(() => 0), reach: p.tight.map(() => [Infinity, Infinity, -Infinity, -Infinity, 0]), cells: null }));
   await (${DIFF_PIXELS})(pairs.map(([i, j]) => [shots[i], shots[j]]), over(tol), (k, x, y, strong) => {
-    const p = boxes[k], o = out[k];
-    for (let q = 0; q < p.probes.length; q++) if (any(p.probes[q].rects, x, y) && !any(p.probes[q].minus, x, y)) o.hits[q]++;
-    for (let t = 0; t < p.tight.length; t++) if (any(p.tight[t].rects, x, y) && !any(p.tight[t].minus, x, y)) {
-      const r = o.reach[t];
-      r[0] = Math.min(r[0], x); r[1] = Math.min(r[1], y); r[2] = Math.max(r[2], x); r[3] = Math.max(r[3], y); r[4]++;
-    }
+    if (k !== at) { finish(); start(k); }
+    const o = out[k], i = y * W + x;
+    marked[i] = 1;
     if (!strong) return;
     o.changed++;
-    if (any(p.solid, x, y)) return;
-    if (!any(p.ambient, x, y)) { o.stray++; return; }
+    if (cover[i] === SOLID) return;
+    if (cover[i] !== AMBIENT) { o.stray++; return; }
     if (!o.cells) o.cells = new Uint32Array(cw * ch);
     o.cells[Math.floor(y / cell) * cw + Math.floor(x / cell)]++;
   }, size, { differ: over(softTol), rects: boxes.map((p) => p.soft) }, boxes.map((p) => p.shift), boxes.map((p) => p.regions));
+  finish();
   // The clusters of a pair's ambient cells: the on cells grown by one cell, joined where they touch (diagonals too).
   // Fill and bounds are measured on the on cells, before growing.
   const clustersOf = (cells) => {
@@ -329,33 +361,30 @@ const COUNT = String.raw`async (shots, pairs, boxes, tol, softTol, size, cluster
 /** One pair as COUNT counted it; `reach[t]` is null when tightness probe t holds no changed pixel. */
 type Counted = { changed: number; stray: number; hits: number[]; reach: ([number, number, number, number, number] | null)[]; clusters: number; loose: Rect[] };
 
-const round = (n: number) => Math.round(n * 1000) / 1000;
-
-/** The `drawn:` lines for `page` (drawnRead). */
-export async function drawn(page: GatePage, ctx: DrawnContext): Promise<string[]> {
-  return (await drawnRead(page, ctx)).lines;
-}
-
 /**
  * Which pairs drawnRead compares, from the raw frames the rules read: `objs` are the page's objects, `cuts` the trace's
  * cuts in ms, `stepped` the stepped values, each with the object it moves (or null), `whole(i, j)` whether frames i
- * and j can be compared (every box in both is numbers), and `level(i, j)` whether they can be and sit at one scroll
- * position. DRAWN_SAMPLES pairs at most, DRAWN_EVEN or more of them spread evenly over the frame steps; the rest at
- * events, in this order, each class ranked on its own:
+ * and j can be compared (every box in both is numbers), `level(i, j)` whether they can be and sit at one scroll
+ * position, and `uncut(i, j)` whether no cut covers a frame step between them. DRAWN_SAMPLES pairs at most, DRAWN_EVEN or
+ * more of them spread evenly over the frame steps; the rest at events, in this order, each class ranked on its own:
  *
  * 1. Every cut: the frame at or before it, and the next frame. drawnRead also compares the step into that frame.
  * 2. An object going gone or coming back (flips), the bigger drawn box first. When its gone gap lasts HOLD_MS or more,
  *    or runs to the edge of the frames read, the pair also names its fade reference (fadeRef).
- * 3. One stretched pair per slow object, whose box moves but never more than DRAWN_MOVE_PX in one frame step: frame k
- *    and the first later frame at the same scroll position, up to DRAWN_SLOW_FRAMES on, where it has moved more than
- *    DRAWN_MOVE_PX; the k with the shortest stretch.
+ * 3. Stretched pairs for each slow object, one in each scene (the frames between two cuts, or all of them with no cut)
+ *    where its box moves but never more than DRAWN_MOVE_PX in one frame step: frame k and the first later frame at the
+ *    same scroll position, up to DRAWN_SLOW_FRAMES on, where it has moved more than DRAWN_MOVE_PX; the k with the
+ *    shortest stretch. A cut changes the view under the object, so no stretch runs over one, and a box that is right in
+ *    one scene may be wrong in the next. First each object that is slow in every scene and at every cut gives its
+ *    shortest. The other scenes of each object follow. They leave half the pairs still left to class 4, or fewer when it
+ *    has fewer jumps over DRAWN_MOVE_PX, scrolls and boundaries.
  * 4. Box jumps, scrolls and stepped drawing boundaries (the largest DRAWN_BOUNDARIES of those), by the largest box
  *    move or scroll, in px. A box moves across a scroll only as far as it moves in both frames of reference
  *    (moveAcross).
  *
  * On a tie, the earliest first. Every pair but a slow one is two frames in a row, and may span a scroll.
  */
-function pickPairs(frames: Frame[], objs: Obj[], cuts: number[], stepped: [string, string | null][], view: { width: number; height: number }, scrolled: boolean, whole: (i: number, j: number) => boolean, level: (i: number, j: number) => boolean): PairPick[] {
+function pickPairs(frames: Frame[], objs: Obj[], cuts: number[], stepped: [string, string | null][], view: { width: number; height: number }, scrolled: boolean, whole: (i: number, j: number) => boolean, level: (i: number, j: number) => boolean, uncut: (i: number, j: number) => boolean): PairPick[] {
   const { width: vw, height: vh } = view;
   const steps = frames.slice(0, -1).flatMap((_, k) => (whole(k, k + 1) ? [k] : []));
   if (steps.length === 0) return [];
@@ -377,8 +406,7 @@ function pickPairs(frames: Frame[], objs: Obj[], cuts: number[], stepped: [strin
 
   const stepSet = new Set(steps);
   for (const c of [...cuts].sort((a, b) => a - b)) {
-    let k = -1;
-    while (k + 1 < frames.length && frames[k + 1]!.ms <= c + 1e-6) k++;
+    const k = cutFrame(c);
     if (stepSet.has(k)) add({ k, m: 1, event: "cut", cut: c });
   }
 
@@ -409,20 +437,34 @@ function pickPairs(frames: Frame[], objs: Obj[], cuts: number[], stepped: [strin
     add({ k: g.k, m: 1, event: g.event, ...(ref === null ? {} : { ref: { name: o.name, frame: ref } }) });
   }
 
-  for (const o of objs) {
-    const most = Math.max(0, ...steps.map((k) => jumpAt(k, o.name)));
-    if (most > DRAWN_MOVE_PX || most <= CHANGE_PX) continue;
+  /** Whether object `n`'s box moves over frames `from` to `to`, but never more than DRAWN_MOVE_PX in one frame step. */
+  const isSlow = (n: string, from: number, to: number) => {
+    const most = Math.max(0, ...steps.map((k) => (k >= from && k < to ? jumpAt(k, n) : 0)));
+    return most <= DRAWN_MOVE_PX && most > CHANGE_PX;
+  };
+  /** Object `n`'s shortest stretched pair in the scene of frames `from` to `to`, or null when it is not slow there or never moves that far. */
+  const slowPair = (n: string, [from, to]: [number, number]) => {
+    if (!isSlow(n, from, to)) return null;
     let best: PairPick | null = null;
-    for (let k = 0; k < frames.length && (best === null || best.m > 2); k++) {
-      if (!whole(k, k) || !drawnAt(k, o.name)) continue;
-      for (let m = 2; m <= DRAWN_SLOW_FRAMES && k + m < frames.length && (best === null || m < best.m); m++) {
-        if (!level(k, k + m) || !drawnAt(k + m, o.name) || movePx(box(k, o.name), box(k + m, o.name)) <= DRAWN_MOVE_PX) continue;
-        best = { k, m, event: `slow ${o.name}` };
+    for (let k = from; k <= to && (best === null || best.m > 2); k++) {
+      if (!whole(k, k) || !drawnAt(k, n)) continue;
+      for (let m = 2; m <= DRAWN_SLOW_FRAMES && k + m <= to && (best === null || m < best.m); m++) {
+        if (!level(k, k + m) || !drawnAt(k + m, n) || movePx(box(k, n), box(k + m, n)) <= DRAWN_MOVE_PX) continue;
+        best = { k, m, event: `slow ${n}` };
         break;
       }
     }
-    if (best) add(best);
-  }
+    return best;
+  };
+  const scenes = frames.reduce<[number, number][]>((runs, _, k) => {
+    if (k > 0 && uncut(k - 1, k)) runs[runs.length - 1]![1] = k;
+    else runs.push([k, k]);
+    return runs;
+  }, []);
+  const slow = objs.map((o) => scenes.flatMap((s) => slowPair(o.name, s) ?? []).sort((a, b) => a.m - b.m || a.k - b.k));
+  slow.forEach((pairs, i) => {
+    if (pairs.length > 0 && isSlow(objs[i]!.name, 0, frames.length)) add(pairs.shift()!);
+  });
 
   const pool = new Map<number, { k: number; size: number; event: string }>();
   const offer = (k: number, size: number, event: string) => {
@@ -443,6 +485,12 @@ function pickPairs(frames: Frame[], objs: Obj[], cuts: number[], stepped: [strin
     });
   });
   for (const b of byRank(boundaries).slice(0, DRAWN_BOUNDARIES)) pool.set(b.k, { k: b.k, size: Math.max(b.size, pool.get(b.k)?.size ?? 0), event: b.event });
+
+  // A jump too short for the ghost test, or one a cut covers, needs no pair kept for it.
+  const telling = [...pool.values()].filter((p) => (p.size > DRAWN_MOVE_PX || p.event.startsWith("drawing")) && uncut(p.k, p.k + 1)).length;
+  const until = slots - Math.min(telling, Math.ceil((slots - picks.length) / 2));
+  const others = slow.flatMap((pairs) => pairs.map((p, i) => ({ p, i }))).sort((a, b) => a.i - b.i);
+  for (const { p } of others) if (picks.length < until) add(p);
   for (const p of byRank([...pool.values()])) add({ k: p.k, m: 1, event: p.event });
 
   // The rest spread evenly over the frame steps no event took, so every sample is a different pair.
@@ -457,9 +505,9 @@ function pickPairs(frames: Frame[], objs: Obj[], cuts: number[], stepped: [strin
  * change where it is drawn: an object that fades out (or in) may be all but invisible in the frame next to its gone
  * one, so its last step changes nothing on screen, as a slow box moves less than DRAWN_MOVE_PX in one. Walking from
  * `from` (its drawn frame in that pair) in direction `dir`, up to DRAWN_SLOW_FRAMES frames, while it stays drawn and
- * the frame can be compared with `gone`: the frame that differs most from `from` in what the record says, each value
- * in its moves by its share of its range over the run and its box by its move in lengths of the object. The earliest
- * such frame on a tie. Null when nothing it reports differs. pickPairs asks for it only when the object stays gone
+ * the frame can be compared with `gone` (a cut may lie between them: the object is drawn on both sides of it): the
+ * frame that differs most from `from` in what the record says, each value in its moves by its share of its range over the
+ * run and its box by its move in lengths of the object. The earliest such frame on a tie. Null when nothing it reports differs. pickPairs asks for it only when the object stays gone
  * HOLD_MS or more, or to the edge of the frames read: an object reported gone for a shorter gap is judged on its pair
  * alone, wherever the gap sits.
  */
@@ -520,7 +568,8 @@ function fadeRef(frames: Frame[], o: Obj, from: number, dir: number, gone: numbe
  *   page may switch its scene at the cut or after it. A cut is a scene change when the larger change of the two is more
  *   than CUT_SHARE of the viewport, or more than CUT_TIMES the most pixels any other pair changes (the ratio is not
  *   used on a page where no other pair changes at all). Neither step is
- *   judged for anything else, whichever pair it is sampled as, and neither sets that most. Any other cut is a small
+ *   judged for anything else, whichever pair it is sampled as, and neither sets that most: a cut that got no pair of
+ *   its own (pickPairs has room for DRAWN_SAMPLES less DRAWN_EVEN) excuses its steps too. Any other cut is a small
  *   cut (a part that snaps into a slot, a light that flips, a panel that appears in one frame): it passes when it
  *   changes some pixels and, in each of the two steps, the pixels outside every object are no more than DRAWN_STRAY of
  *   those changed and DRAWN_STRAY_PX (the objects counted are the ones that changed in that step, in both of its
@@ -534,8 +583,7 @@ export async function drawnRead(page: GatePage, ctx: DrawnContext): Promise<{ li
   const records = (await page.state()).objects;
   const names = Object.keys(records);
   if (names.length === 0) return none;
-  // Imported when called: kind-gate.ts imports this file.
-  const spanMs = ctx.spanMs ?? (await import("./kind-gate.ts")).SPAN_MS;
+  const { spanMs } = ctx;
   const frames = await page.rawFrames(0, spanMs);
   const view = await page.viewport();
   const { width: vw, height: vh } = view;
@@ -545,12 +593,16 @@ export async function drawnRead(page: GatePage, ctx: DrawnContext): Promise<{ li
     return { name, record: { box: r.box, moves, ...(r.halo !== undefined ? { halo: r.halo } : {}) }, tols: moves.map((v): [string, number] => [v, stillTol(series(frames, v))]) };
   });
   // A frame with a box missing or not numbers is the objects rule's to report.
-  const read = (f: Frame) => names.every((n) => f.boxes?.[n]?.every(Number.isFinite) === true);
-  const whole = (i: number, j: number) => read(frames[i]!) && read(frames[j]!);
+  const read = frames.map((f) => names.every((n) => f.boxes?.[n]?.every(Number.isFinite) === true));
+  const whole = (i: number, j: number) => read[i]! && read[j]!;
   const level = (i: number, j: number) => whole(i, j) && (frames[i]!.scroll ?? 0) === (frames[j]!.scroll ?? 0);
+  // How many frame steps the listed cuts cover before each frame: no cut lies between two frames with one count.
+  let covered = 0;
+  const cutsBefore = frames.map((f) => (cutAt(ctx.cuts ?? [], f.ms) ? covered++ : covered));
+  const uncut = (i: number, j: number) => cutsBefore[i] === cutsBefore[j];
   const owner = objectOf(records);
   const stepped = (ctx.stepped ?? []).map((n): [string, string | null] => [n, owner.get(n) ?? null]);
-  const picks = pickPairs(frames, objs, ctx.cuts ?? [], stepped, view, ctx.kind === "scroll", whole, level);
+  const picks = pickPairs(frames, objs, ctx.cuts ?? [], stepped, view, ctx.kind === "scroll", whole, level, uncut);
   if (picks.length === 0) return none;
 
   // A pick with a fade reference is also compared from that frame to its gone frame, for that object's ghost alone.
@@ -590,9 +642,8 @@ export async function drawnRead(page: GatePage, ctx: DrawnContext): Promise<{ li
   /** Per object: the pairs where it truly changed, those where it was unjudged, and its tightness reads. */
   const seen = new Map<string, { changed: number; unjudged: number; event: { i: number; ok: boolean }[]; run: { i: number; reach: Reach }[] }>();
   const time = (i: number) => [round(frames[picks[i]!.k]!.ms), round(frames[picks[i]!.k + picks[i]!.m]!.ms)];
-  /** The frame steps around each cut, the one into its frame and the one out of it: judged by the cut check alone. */
-  const cutSteps = new Set(picks.flatMap((p) => (p.event === "cut" ? [p.k - 1, p.k] : [])));
-  const atCut = (p: PairPick) => p.event === "cut" || (p.m === 1 && cutSteps.has(p.k));
+  /** A pair on a step that a listed cut covers, whether that cut got a pair of its own or not: the cut check alone judges it. */
+  const atCut = (p: PairPick) => !uncut(p.k, p.k + p.m);
   picks.forEach((p, i) => {
     if (atCut(p)) return;
     const [a, b] = time(i);

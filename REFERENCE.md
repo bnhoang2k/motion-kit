@@ -1,10 +1,11 @@
 # motion-kit reference
 
-For calling motion-kit from your own code. Some code names are older than the words here and
-change in the next version: a preset is `feel`, a transition is `move`, a setting is `knob`, a
+For calling motion-kit from your own code. Some code names differ from the words here:
+a preset is `feel`, a transition is `move`, a setting is `knob`, a
 reference example is a bar (`bars/`), and a type of continuous motion is a `kind` (`kinds/`).
 
-Each transition is two numbers: `visualDuration` (seconds until it looks done) and `bounce` (0 to 0.4).
+Each transition is two numbers: `visualDuration` (seconds until it looks done) and `bounce` (0 to 0.4,
+or 0 to 0.8 on a [film feel](#film-feels)).
 Every call says `byTouch`. Without a touch, bounce is 0.
 
 Install `motion` (for React and the DOM), `three` (for three.js), or both, next to motion-kit.
@@ -19,6 +20,16 @@ import overrides from "./motion.json";
 
 const cfg = resolve(overrides);
 <motion.div animate={{ x: 200 }} transition={transition(cfg, "sidebar", "move", { byTouch: false })} />
+```
+
+To stagger a list, pass the delay to `transition()`, which gives it to opacity and color too. In a `motion`
+component a `delay` added to the result afterwards moves only the transforms:
+
+```tsx
+import { staggerOf, transition } from "motion-kit/motion";
+
+<motion.li initial={{ y: 24, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+  transition={transition(cfg, "sidebar", "enter", { byTouch: false, delay: i * staggerOf(cfg, "sidebar") })} />
 ```
 
 Wrap the app in `<MotionConfig reducedMotion="user">`. Motion then drops travel on its own.
@@ -42,6 +53,12 @@ tween({ from: mesh.position.x, to: 3, spring: tx(cfg, "sidebar", "move", { byTou
 To change course mid-flight, call `retarget(to, spring)` on the tween with the new transition's
 spring. It keeps the current position and speed, so the motion bends instead of jumping.
 
+Under reduced motion the tween jumps to the target at once: `onUpdate` runs inside `tween()` or
+`retarget()`, so the first call cannot use the tween yet. After a `retarget()` from a callback it runs in
+the next frame. The move still ends after its normal settle time: `done` turns true, `onUpdate` runs once
+more and `onDone` follows, never inside `tween()` or `retarget()`, so it may use the tween, and a loop built
+on it keeps its pace. `stop()` or `retarget()` before then cancels it.
+
 ## Blender
 
 ```bash
@@ -50,17 +67,34 @@ pnpm exec motion-kit resolve --out motion.resolved.json
 
 Then, in a Blender script, `from motion_bake import load_resolved, move_for, bake_property` from
 `node_modules/motion-kit/blender/`. Set new keys to LINEAR first.
+The bake keys one frame at a time until the spring is within 0.5 % of the target, then lands on it.
+For bounce above 0.4 that takes longer than 1.8 × `visualDuration`, and the bake grows to match.
 
 ## The numbers file
 
 `motion.json` holds only your changes. Everything else comes from the kit's defaults, so an
-upgrade brings new defaults and your changes still win. Add your own preset with `extends`, and
+upgrade brings new defaults and your changes still win. The kit ships one preset, `default`.
+Add your own preset with `extends`, and
 map parts of your app (here `sidebar` and `dialog`) to presets with `use`:
 
 ```json
-{ "feels": { "playful": { "extends": "whimsical", "moves": { "tap": { "bounce": 0.25 } } } },
-  "use": { "sidebar": "calm", "dialog": "playful" } }
+{ "feels": { "playful": { "extends": "default", "moves": { "tap": { "bounce": 0.25 } } } },
+  "use": { "sidebar": "default", "dialog": "playful" } }
 ```
+
+### Film feels
+
+A UI bounce of 0.4 is too small to see in a rendered film. A feel with `"medium": "film"` accepts
+bounce from 0 to 0.8; every other feel keeps 0 to 0.4. A feel that `extends` a film feel is a film feel
+too, unless it sets `"medium": "ui"`. Use it only for rendered video, never for an app's UI.
+
+```json
+{ "feels": { "film": { "extends": "default", "medium": "film",
+    "moves": { "move": { "visualDuration": 0.4, "bounce": 0.6 } } } } }
+```
+
+At bounce 0.6 a spring overshoots about 25 % of its travel; at 0.4, about 10 %. It also takes longer
+to rest, and the three.js tween and the Blender bake both wait for it.
 
 `pnpm exec motion-kit validate` checks the file. It rejects a misspelled key (`bouce`), a wrong
 shape (`"feels": []`) and a value out of range, and lists every problem at once. Exit codes:
@@ -112,7 +146,7 @@ still valid, and it resolves as before. `kinds` is allowed only with version 2.
 ```json
 {
   "version": 2,
-  "use": { "sidebar": "calm" },
+  "use": { "sidebar": "default" },
   "kinds": {
     "live": { "release": { "visualDuration": 0.3, "bounce": 0.1 } },
     "idle": { "period": 6 },
@@ -125,8 +159,7 @@ still valid, and it resolves as before. `kinds` is allowed only with version 2.
 only a value that cannot run: not a finite number, zero or below for a time, and a `bounce` outside
 0 up to (not including) 1. It also rejects a setting it does not know. After the `is valid.` line,
 `validate` prints how far each setting sits from its base. A base is the value the kit's reference
-example for that type uses. When the example is in `bars/`, the line also names it, as in
-`at base (<example>: 4.0 s)`. The distance is information, and it never changes the exit code:
+example for that type uses. The distance is information, and it never changes the exit code:
 
 ```text
 live.release.visualDuration 0.3 s, 27% above base 0.235 s
@@ -160,8 +193,8 @@ example feels like, when it fits and when it is wrong. An example's folder holds
 file, no build step), `bar.json` (its contract, its settings and its asset contract), `notes.md`
 (how to reuse it) and `trace.json` (the values the page must match). Its fonts sit in `fonts/`.
 
-Each type of continuous motion has a folder in `kinds/` with `rules.md` (what every page of that
-type must do), `dial-set.json` (every feel number a reference example of that type is tuned by,
+`kinds/rules.md` holds the rules for every page. Each type of continuous motion has a folder in `kinds/` with `rules.md` (the
+extra rules for a page of that type), `dial-set.json` (every feel number a reference example of that type is tuned by,
 each with what it means) and `dials.json` (each setting you can change in `motion.json`, its base
 and the reference example that sets it). A setting is a dial-set entry made public. Your AI coding tool reads them from
 `node_modules/motion-kit/`. `AGENTS.md` in the same folder tells it how.
@@ -180,7 +213,7 @@ an example file is missing or is not valid JSON, or the path is not a folder it 
 ## Gates
 
 `pnpm exec motion-kit gate <page.html>` runs the gate on one page. It opens the page in a
-headless browser, steps its clock, plays input and checks the rules in that type's `rules.md`. It
+headless browser, steps its clock, plays input and checks the rules in `kinds/rules.md` and that type's `rules.md`. It
 needs Playwright: `pnpm add -D playwright && pnpm exec playwright install chromium`.
 
 The command prints `passed`, `partial` or `failed: n`. Exit codes: 0 passed, 1 failed or partial,
@@ -202,99 +235,18 @@ and the gate prints a `note:` line that says why.
 
 Before it judges a page, the gate checks its own reading of the page. One of those checks, sudden
 jumps, fails a value that moves in one frame step what it should spread over the step. It runs on every
-page, as the `suddenJumps` rule of each kind's gate, and on every example. It seeks every step that moves
-a visible share of its range (5%), or more than 2.5 times the larger frame step beside it, at eight even
-sub-steps, and the eight sub-steps before and after it, and judges spans of 1, 2 and 4 sub-steps that
-overlap the step. A span may cross the frame edge. The step fails when a span moves more than 2.5 times
-the larger of the two spans of the same width beside it, and carries at least a third of the step's
-change. A kink of a fraction of a pixel in a measured value, such as the centre of a cloud of grains, is
-no jump. A jump stands out at the width it lands in: a hold, a 40 px tween of a few milliseconds and a
-hold lands in one to four sub-steps, and fails at each offset. An ease, a spring or a speed corner
-changes gradually, so each of its spans has a neighbor of about the same size and passes. So does a shake
-that puts more than half of a leg in one frame: its sub-steps are smooth. So does a cusp, however much it
-stands out: circInOut has a square-root cusp at its midpoint, and cubic-bezier(1,0,0,1), a plain CSS ease,
-a cube-root one (the speed has no bound at one point, and no jump). Their spans stand out from their
-neighbors by 2.6 to 2.9 and by 4 to 5, and a steeper cusp stands out by more, so no cap on that ratio can
-tell a cusp from a jump. What does is the largest change in a window of the step as the window is cut in
-half: the step is seeked at 256 sub-steps, and 32 more past each end of it, and a window that overlaps the
-step slides over them, 1/8, 1/16 and 1/32 of a frame wide (so a cusp in the last or first tenth of a frame
-is read whole). A jump keeps its size (0.98 to 1.0 of the one before in a smooth move; 0.86 then 0.92 for
-the smallest jump examined), a cusp's shrinks (0.71 for a square root, 0.80 for a cube root, 0.84 at the
-most). The step shrinks as a cusp does when its largest window falls to 0.88 of the one before at both
-halvings. A tween of a few milliseconds shrinks too (0.5), so a span as wide as the one that stood out,
-centred on the step's steepest sub-step, is also seeked at 128 sub-steps: the largest change in 2 of them
-against the largest in 8 is 0.40 to 0.67 for a cusp and 0.25 to 0.33 for a smooth tween (its speed is
-bounded), and at 0.36 or more the speed has no bound. A hold, a jump and a hold has no neighbor, and a jump
-keeps its size as the window narrows.
+page, as the `suddenJumps` rule of each kind's gate, and on every example. It looks for two things. A **snap** is a
+change with no time in it: the check halves the step again and again, and the change is still there. An ease, a
+spring or a cusp loses its change on the way, however steep it is, so circInOut and cubic-bezier(1,0,0,1) pass and
+a 10 px snap in the middle of either fails. A **flick** takes some time, but less than a frame, and stands out from
+the frame before it and the frame after it. A page that works its motion out in fixed steps (physics at 1/120 s,
+whole frames only) snaps evenly, step after step: each step is judged against the ones beside it.
 
-A cusp whose speed has no bound passes where the value leaves a hold or reaches one: an ease-out or an
-ease-in at a vertical tangent, such as cubic-bezier(0,1,0,1), circOut or circIn, where the value is still
-(within 1/10000 of its range) for a frame up to the cusp and still moving a frame after it, or still for a
-frame from it and moving a frame before it, read at both ends and the middle (so a flick of 2 to 10 ms,
-back at rest a frame later, is no ease-out and no ease-in; the cusp may sit just past the frame's edge), and where the value turns at it: it runs one way for a
-frame into the cusp and back for a frame out of it, as out on circIn and back on circOut does (a bounce). Any
-other step that shrinks as a cusp does passes only as the middle of a steep ease:
-a true cusp (circInOut, cubic-bezier(1,0,0,1)), or the straight middle of cubic-bezier(x1,0,1-x1,1) with x1
-from 0.9 to 0.995, which is often far narrower than a frame. That middle is the top of one bell. Each frame
-step beside it moves the same way, at least 0.02 of the step and at least 1.25 times the step beyond it:
-the ease's flanks carry 0.115 to 0.59 of the step at any range from a scale of 1 to 1.02 to 5000 px, and
-fall away by 1.30 to 2.7 at any phase from 150 to 1200 ms (1.30 is a square-root cusp's); a flick's tails
-carry at most 0.0063 of its step, a hold beside a flick moves 0, and beside a tween inside a steady move
-the step beyond moves as much (1.0 to 1.07). And it bends smoothly into its flanks: a window that slides
-over the three frames, halved from two frames to 1/16 of a frame, keeps no more of the change at each
-halving than at the one before, give or take 0.02. The ease keeps less each time (0.73 to 0.84 at the first
-halving, 0.51 to 0.76 at the last); a tween on the flank or the top of a fast ease holds its size once the
-window covers it, so a halving keeps more than the one before. So a flick of 2 to 20 ms on an eased curve
-fails, circInOut and cubic-bezier(1,0,0,1) included: in a hold, as a recoil out and back, or one way inside
-a steady move. The jump sweep (test/jump-sweep.test.ts) reads this rule on 1,413 motions at 64 start phases
-a frame each, with no browser, and every honest one passes at every phase but the known limits below.
-
-A step of at most the value's unit floor is too small to see and is not examined, and a value whose whole
-range is within its unit floor is still (float noise of 1e-5 px, a 1/64 px snap). A NaN frame fails its
-value. Under input, the one step in which a press lands or a scroll burst starts is left out (a thumb that
-jumps to the press, a toast that shows on the first scroll tick: the response is out of proportion to the
-input's step, and the input has no pace yet), and a step in which the pointer or the scroll moves is left out when the value moves
-about as far per px of the input as it does in its other input frames: a value that follows the hand
-one to one, or a raw scroll-linked value held between scroll samples, passes, and two lurches in a row do
-not excuse each other (a value that follows the hand at a steady speed and stops dead the frame after is a
-speed corner and passes). A page that moves a value in whole frames only shows a hold and a jump at every
-frame, so a run of four frames of that is skipped with a `note:` line; one teleport on such a page still
-fails. A value that a stepped drawing moves on purpose must be named in a bar's `stepped`; on any other
-page its drawings are jumps.
-
-Known limits. A tween of a frame or two is a jump at 60 fps that the sub-steps may not tell from a fast
-ease (a flick that comes home on legs of 2 frames or less is judged for a pop by the envelope instead);
-sharp eases under 63 ms are the same edge. In the jump sweep, at 64 start phases a frame: a linear tween of
-20 ms is smooth at the sub-steps and passes at every phase, in a hold, inside a move or as a recoil. A
-flick of 20 ms that leaves or reaches a hold at a vertical tangent (circOut, circIn) lasts more than a frame,
-is still moving a frame past its cusp and passes as an ease at 46 and 45 of 64 (the same flicks of 2, 5 and
-10 ms fail at every phase), and a recoil out on circIn in 10 or 20 ms turns at one and passes as a bounce at
-47 or 46.
-A flick of 40 px at the top of a fast ease-in moves about as much as the ease's own frame steps and is often
-not examined (19 of 24 such cases pass at 4 to 64 of 64). A cubic-bezier(0.98,0,0.02,1) tween retargeted from where it
-is at u = 0.5 or 0.53 (an interrupted transition) stops dead at its fastest and passes at 0 to 50 of 64.
-Penner's and GSAP's expo.in and expo.out leave or reach rest with a true jump of 2^-10 of the range, and
-expoInOut with 2^-11: over 5000 px, 600 to 1200 ms, that is 2.4 to 4.9 px, and it fails at every phase. A
-snap of 10 to 40 px on a steep in-out ease, planted at u = 0.2 to 0.8 on 15 eases (cubic-bezier(x1,0,1-x1,1)
-for the ten values of x1 from 0.83 to 1, cubic-bezier(0.9,0,0.4,1), cubic-bezier(1,0,0.5,1), expoInOut,
-circInOut and quintInOut): at u = 0.5, 30 of 45 cases pass at 6 to 64 of 64 (the snap is read as part of the
-ease), and at the other u 45 of 270 pass at 2 to 64 of 64, 43 of them 10 px snaps too small beside the ease's
-own steps to be examined. A snap where an ease leaves or reaches a hold at a vertical tangent is read as part
-of the cusp (10 of 12 such cases pass at 54 to 64 of 64). A 10 px snap at the start or end of an ordinary ease
-is often not examined (3 of 36 such cases, on linear and cubicOut, pass at 16 to 58 of 64). A flick of 120 px
-in 2 to 20 ms inside a move of 3000 px over 2000 ms (25 px a frame, under 5% of the move) is missed at some
-phases: linear at 5, 11, 21 and 64 of 64 (2, 5, 10 and 20 ms; a flick that falls across a frame edge puts
-about half of it in each frame, and neither stands out), circInOut at 2 to 14, and cubic-bezier(1,0,0,1) at
-1 to 6. A snap of 20 px in the middle of a move of 1000 px (a cubic in-out over 600 ms, about 42 px a frame
-there) passes at 64 of 64. In a probe of 1,296 tweens of 2 to 10 ms placed across each ease, the
-rule misses 163 on cubic-bezier(0.98,0,0.02,1), 361 on (0.9,0,0.1,1), 103 on (1,0,0,1) and 147 on
-circInOut, most of them on the ease's middle. A swing that crosses home as |s|^0.2, a cusp far steeper than
-any ease's, tops one bell as an ease does and passes at every phase. A move rounded to whole pixels shows a step of 1 px beside a hold at the slow end of an ease; every sub-step of it looks like a 1 px snap on a still value, so it fails. A raw scroll mapping or a rubber band under a drag whose gain changes by more than 2.5 times across the input does not keep the input's pace, and a hand-written spring that integrates whole frames fails where its steps turn small; the size test does not reach any of these. A jump that opposes the move it
-sits in cancels part of itself in the frame step, and one that is less than 2.5 times the steps beside it
-in a move whose steps are all large (one frame at double speed in a 30 px a frame move) is not examined.
-A grab pop in the step a press lands in is not examined, and one of up to 2.5 times the pointer's step passes under a drag. A measured value that jumps for
-real (an unweighted centre of grains that die one by one) is a wrong value: weight a centre by what is
-drawn.
+A step of at most the value's unit floor is too small to see. A NaN frame fails its value. Under input, the one step
+in which a press lands or a scroll burst starts is left out, and so is a step in which the value moves about as far
+per px of the input as it does in its other input frames. A value that a stepped drawing moves on purpose must be
+named in `stepped` (in the page's `__state()`, or a bar's `trace.json`); unnamed, its drawings are jumps. `kinds/rules.md` has the whole rule and its
+known limits, and the jump sweep (test/jump-sweep*.test.ts) reads it on 1,499 motions, all but two of them at 64 start phases a frame.
 
 A copied example's `trace.json` may carry optional fields the gate reads: `cuts` (times in ms where a
 value may jump; a cut is a scene change, or a small cut that changes only pixels the page's `objects`
@@ -308,37 +260,28 @@ reports, it must change, after every cause it must end where it was just before 
 there, and inside each cause its swings (peaks, as distance from home) never grow. Every other rule
 still reads it.
 
-A fourth optional field, `extents`, names values that are an edge of many moving parts, such as
-the box around 24 cards on one canvas: `"extents": { "top": { "edge": "top", "parts": ["card0", "card1", ...] } }`. `edge` is one of
-`top`, `bottom`, `left`, `right`, `width` and `height`, and `parts` lists 2 or more objects the page
-reports in `__state().objects`. Such a value turns when another part becomes the extreme one, not
-because a body passes its rest, so the envelope's pulse attack bound and the `overshoot` rule leave
-it out. The gate guards the name: the value must be a `px` value the page reports, and in every frame
-where a part is drawn it must equal that edge of the union of the drawn parts' boxes (within 0.5 px),
-with 2 or more parts drawn in most of those frames. The edge must pass from one part to another at
-least once, and no part may turn round (go one way and then back, by 0.5 px or more, along the edge's
-own coordinate) and then come to rest while it holds the edge, so a single body cannot be named, with a
-decoy beside it or without, however it drifts across the edge: a turn made by one part that then rests
-is a body passing its rest, and the value is then judged in full. (A turn made while three parts or more hold that side in turn, within 1 s before or after it, is the edge of a group and is not read; three holders at another time excuse nothing. A body hidden beside two decoys that each take the edge in turn within that second of its turn is not found, a known limit.) Pops, fades and every other rule
-still read it, except that a frame step where a part comes back or goes gone is read as the edge of the
-parts drawn in both frames moved it, since the edge then jumps because who is in the union changed. A
-part drawn in both frames that jumps in that step is still a pop, and `suddenJumps` leaves the step out only when that change is under 5% of the value's range. Every other value on the page is
-judged in full. A part that is not drawn reports a box of 1 by 1, as any object does, so the value
-must leave it out of its edge.
+A fourth optional field, `measured`, names values the page reads off its drawing, such as the box around 24 cards on one
+canvas: `"measured": ["top", "height"]`. Such a value turns or jumps when a card comes, goes or takes over an edge, though no
+body moves that way. No rule judges how it moves. Each name must be read by a channel in `trace.json`, so the example check compares it
+with the recording at every frame. The gate prints the names in a `note:` line. On your own page, report what moves instead.
 
 Known limits of the other gates, by rule. Each is a gap that is left as it is. "Fails" means a correct page fails; "passes" means a broken page passes.
 
-- Loop sort. A cycle shorter than 500 ms is no loop, so a designed shimmer or vibration of 155 to 180 ms is a buzz that must come to rest. A lead-in longer than 2 s is no loop: a slow exponential slide with a 3.1 s bob on one value, a spring that settles over 2.55 s before a 2 s breath, and a bouncy spring still 0.033 off at 2 s before a 1.6 s breath all fail. Smooth motion with no one period of 0.5 to 7.5 s is no loop: two unrelated sines (6 px at 1.3 s plus 4 px at 2.1 s repeat only every 27.3 s), and a breath of 8, 9 or 10 s, must come to rest. A bounce that loses no energy repeats at a fixed period with equal peaks, so it is a loop, and the gate cannot tell it from a designed bob. A creep of 12 px a second from load that never stops is a loop too, as a marquee is, because the sort cannot know the page's intent. A value in `deg` whose rest angle walks 3 deg each cycle counts as a ticking hand. A loop that stops dead mid-swing and holds (a 40 px bob that halts at its fastest, 168 px a second, after 4 cycles) passes, because no rule tests a sudden stop. The read ends 17 s from the first move, so a bob that freezes at 17.5 s, or a breath that snaps off at 20 s, is not seen to end. On an idle page a value that is no loop is not asked to rest, so a float of two sines, a 10 s float, a bob that sinks a little each cycle, and a spring that never settles (damping ratio 0.01, still 5 px wide after 10 s) pass there.
-- Wraps and steps. A value that wraps or steps on purpose reads as a pop on a page that cannot declare it, and fails the envelope and `suddenJumps`. A bar names its stepped values in `stepped`; any other page has no way to. The wrap of a CSS marquee (translateX from 0 to -50%: 299.167 px in the frame after 6000 ms, or a 400 px tile at 80 px a second that wraps every 5 s), a skeleton shimmer whose 600 px reset happens off its box, a spinner on `steps(12)` (30 deg every 83 ms), a quartz second hand that jumps 6 deg once a second, a blinking caret, and the opacity restart of Tailwind's `animate-ping` all fail. The same marquee reported as an unwrapped offset passes.
-- Jumps, besides those above. A jump spread over a whole frame by render interpolation has an equal neighbour at every sub-step and passes (79 px against 18.3 px before it, 4.3 times); a tween of 15, 17 or 25 ms with a 60 px jump in a fall of 79 px frame steps passes, and one of 8 or 12 ms is found. A 200 px move done as one 16.7 ms tween that starts half a frame in reads 100 px then 100 px on the grid and passes; shifted by 0.03 ms, it fails the envelope. A page that moves a value in whole frames only is skipped with a note, so a 60 px teleport mid-fall in fixed-step physics with no interpolation (79 px against 17.5 and 19 px beside it) passes. A ball on fixed 1/120 s physics steps with no interpolation fails, because half of each frame's change lands in one sub-step (15.625 px in the frame after 550 ms, 7.708 px in its first half). The gate reads the frame grid at start phase 0, so a glitch between two frames is never seen: a 20 px flick up for 10 ms, or a 60 px teleport for 10 ms, in each 2 s loop passes, though a 120 Hz screen shows it every cycle. A step is examined by its net change, so a jump against the motion hides: a slip of 10 px back in a move of 3 px a frame (net step -7 px, 2.33 times the steps beside it, under 5% of the range), a lurch of 55 px for 2 frames at the top speed of a 2000 px move (2.26 times its neighbour, 4.9% of the range), and a 16 ms flick of 110 px across a frame edge in a 2000 px move (about 95 px against 43.6 px elsewhere) all pass. The press-frame and scroll-burst-start exemptions cover every value, not only the ones the input drives: an ambient 60 px bob whose clock a tap restarts snaps 19.74 px home in one frame, and a header that hides in one frame (0 to -64 px) on the first scroll tick, and both pass. Two scroll lurches excuse each other when theirs are the only two frames that carry a gain (a value that jumps 500 px as the scroll passes 150 px and jumps back when it returns).
-- Rest and off screen. A value that comes back to where it started cannot be told from one that never played: a toast that slides in, holds 4 s and leaves, or fades 0 to 1 to 0, passes when the live page never shows it. A unit with no floor gets 1% of its range, so a count-up from 0 to 10000 that stops at 9920 passes. The read ends 15 s past the stop, so a toast that holds 16 s on a timer and never leaves live passes. The gate waits for the `?seek` sequence to end, so a live beat more than about 1.1 s longer than the seeked one (a reply that waits 2.4 s live and 1 s seeked) reads as mid-beat and fails. A fling whose exponential tail moves less than 0.001 px per 50 ms counts as quiet while the page is still 0.01 to 0.02 px from its snap, and a spring that ticks 0.0001 px for 3 frames past its rest counts as moving, so both fail. A chip that hops 3 px every 1.2 s beside a loop passes, because the quiet second between hops reads as rest. `pausesOffScreen` and `resumes` run only for loops. A page with no loop that pauses when hidden and never resumes passes. A page that restarts only its loop on return passes when a delayed toast has not begun at the trip, because the toast rests where it started either way. A catch-up burst on return (0.3 s of missed time played at 5 times the speed for about 75 ms) passes, because `resumes` checks that a frame runs and the loop moves, not how fast.
-- Reduced motion. A live page may change nothing more than a frame after the input changes, so a toast that holds 4 s, appears in one frame 0.3 s after the release and leaves in one frame after its hold, as a choreo page may, fails. A loop must hold still, so an opacity pulse that keeps running because Motion's own reduced setup (`<MotionConfig reducedMotion="user">` drops transforms and keeps opacity) fails.
-- Live regrab. The rule does not take a loop's own swing off the value, so a dragged dot that also floats with a 3 px, 0.8 s bob fails the press; report the bob as a value of its own.
+- Loop sort. A cycle shorter than 250 ms is no loop, so a designed shimmer or vibration of 155 to 180 ms is a buzz that must come to rest. A lead-in longer than 2 s is no loop: a slow exponential slide with a 3.1 s bob on one value, a spring that settles over 2.55 s before a 2 s breath, and a bouncy spring still 0.033 off at 2 s before a 1.6 s breath all fail. Smooth motion with no one period of 0.5 to 7.5 s is no loop: two unrelated sines (6 px at 1.3 s plus 4 px at 2.1 s repeat only every 27.3 s), and a breath of 8, 9 or 10 s, must come to rest. A bounce that loses no energy repeats at a fixed period with equal peaks, so it is a loop, and the gate cannot tell it from a designed bob. A creep of 12 px a second from load that never stops is a loop too, as a marquee is, because the sort cannot know the page's intent. A value in `deg` whose rest angle walks 3 deg each cycle counts as a ticking hand. A loop that stops dead mid-swing and holds (a 40 px bob that halts at its fastest, 168 px a second, after 4 cycles) passes, because no rule tests a sudden stop. The read ends 17 s from the first move, so a bob that freezes at 17.5 s, or a breath that snaps off at 20 s, is not seen to end. On an idle page a value that is no loop is not asked to rest, so a float of two sines, a 10 s float, a bob that sinks a little each cycle, and a spring that never settles (damping ratio 0.01, still 5 px wide after 10 s) pass there.
+- Wraps. A value that moves smoothly and wraps reads as a pop where it wraps, and fails the envelope and `suddenJumps`: a CSS marquee's translateX from 0 to -50% (299.167 px in the frame after 6000 ms), a skeleton shimmer whose 600 px reset happens off its box, the opacity restart of Tailwind's `animate-ping`. The same marquee reported as an unwrapped offset passes.
+- Jumps. See the known limits of `suddenJumps` in `kinds/rules.md`.
+- Rest and off screen. On a page that starts by itself, a run that its first return on screen starts is not seen. A note that a return shows for a second or more fails `resumes`. A fault that shows on some loads only (a race) can fail once beside the other live checks and then pass alone: the gate prints the first failure as a `note:` and passes the page. A value that comes back to where it started cannot be told from one that never played: a toast that slides in, holds 4 s and leaves, or fades 0 to 1 to 0, passes when the live page never shows it. A unit with no floor gets 1% of its range, so a count-up from 0 to 10000 that stops at 9920 passes. The read ends 15 s past the stop, so a toast that holds 16 s on a timer and never leaves live passes. The gate waits for the `?seek` sequence to end, so a live beat more than about 1.1 s longer than the seeked one (a reply that waits 2.4 s live and 1 s seeked) reads as mid-beat and fails. A fling whose exponential tail moves less than 0.001 px per 50 ms counts as quiet while the page is still 0.01 to 0.02 px from its snap, and a spring that ticks 0.0001 px for 3 frames past its rest counts as moving, so both fail. A chip that hops 3 px every 1.2 s beside a loop passes, because the quiet second between hops reads as rest. `pausesOffScreen` and `resumes` run only for loops. A page with no loop that pauses when hidden and never resumes passes. A page that restarts only its loop on return passes when a delayed toast has not begun at the trip, because the toast rests where it started either way. A catch-up burst on return (0.3 s of missed time played at 5 times the speed for about 75 ms) passes, because `resumes` checks that a frame runs and the loop moves, not how fast.
+- Reduced motion. A live page may change nothing more than a frame after the input changes, so a toast that holds 4 s, appears in one frame 0.3 s after the release and leaves in one frame after its hold, as a choreo page may, fails. A loop must hold still, so an opacity pulse that keeps running because Motion's own reduced setup (`<MotionConfig reducedMotion="user">` drops transforms and keeps opacity) fails. A choreo or sim page that starts by itself and shows a toast for a while fails when reduced motion shows it too, and passes when reduced motion never does. A value that answers in the frame of the input's first sample reads as one that does not answer. A value that still fades just after the input ends under `?seek` is not looked at for rest on the live page, so a fade that never ends there passes.
+- Live regrab. A knob or a number that is scrubbed in place, and that grabs only where it is drawn, fails: the press is aimed as if it had moved with its value. After a dead-straight slanted drag the press may be aimed along the wrong axis. The rule does not take a loop's own swing off the value, so a dragged dot that also floats with a 3 px, 0.8 s bob fails the press; report the bob as a value of its own.
 - Scroll `reverses`. `reverses` reads a loop like any other value, so a scroll page with a loop value passes or fails it by the loop's phase when the scroll turns (a scale breath of 0.1 passes at periods of 1.3, 2 and 3.1 s, and fails at 2.7 s: it moves 0.092 while the page scrolls down, then -0.021 when it scrolls back).
 - Tween guard. At 60 fps a shake with equal peaks reads its peaks up to one frame's travel apart, so it can fail `swings further from home` (a linear shake whose peaks read 8.333 then 9.167 px fails, and so does one that reads 28.252 then 29.953 px). A shake that ramps up by design (1, 2, 4 px) fails the same way, named or not (0.989 then 1.946 px). A named body that gets a push in mid-air which raises no later peak passes (a push of 5.556 or 8.889 px of speed in one frame).
-- Interrupt (a choreo page). A value that only the control moves (a row that collapses on delete, a like that fills, an add to cart) has a jump bound of its clean run's largest step, often 0, so it fails: a row collapse of 5.388 px in one frame against 0. The rest press lands at the centre of the control's box. It misses a control that depends on where it is pressed (a scrubber: the thumb rests at 440), a ring's hole, a control off screen and one that is hidden, so those pages fail; and the page's background counts as a control, so a frozen sequence behind a floating button whose centre hits an unrelated button passes. A control at opacity 0 still takes the press and excuses a frozen sequence. A value the page reports only after a press is not checked. A rest is matched value by value, so a split state (some pieces docked while the others finish, a backdrop gone while the panel opens, one bar out and two never arrived) passes. A stalled answer from the control matches its own toggle run: a second tap that fades a toast out only to 0.5 passes. A peek that holds 2.5 s at rest becomes a reference rest when it is pressed mid-move, since a hold longer than the longest beat (1500 ms) is a rest. The hit test reads the exact press time, not the last drawn frame as a browser does, so a page that hit-tests its last drawn frame fails. A control drawn on a canvas is not an element, and a control inside a shadow root or an iframe is not seen either (the hit test stops at an open shadow host and at an iframe), so the gate does not see them and such a page fails with a piece stuck halfway.
-- Extents. Honest pages that fail: a ring of 5 or 8 cards that turns one slot rests with 2 cards straddling an extreme, so a card that crosses the apex counts as turning round; a staggered list, a carousel, chip reflow and a notification stack hand the edge over only through membership steps, so the guard reads one holder throughout; a fast spark burst's membership step is judged raw past the 5% share; a stack that spreads starts in a tie, and the holder picked depends on the order of the parts in `trace.json`; and a caused spring past its slot fails the extents rule though `overshoot` would allow it. Faults that pass when declared: a part that goes gone for one frame and comes back 800 px away, or the same card remounted under a second name; a reflow that snaps every staying chip 25 px, inside the 5% share of an inflated range; a 30 Hz blink of the holder; a jolt, or a soft spring, that rests 0.6 px inside a still neighbour; one card drawn as 3 aliased layers, which is one object with one box; and an overshoot whose apex is handed between two names.
-- Listed cuts. A cut written to 3 decimals (1233.333 for frame 74) reads the step a frame early and sees no change, so it fails with "the cut at 1233.333 ms changes 0% of the view"; write the exact frame time. A cut listed in the middle of ordinary motion hides a teleport inside the moving part's boxes (a 167 px skip in a slide), and one cut excuses a jump of every boxed part (a cut on a light that excuses an 80 px jump of a card). A scene change is 3 times the most any other pair changes, so on a page whose other motion is slow or small any glitch counts as one. A cut on a frame where nothing changes passes on any moving page, and its exemption of the 2 frames before it hides a teleport there. Only the first 16 cuts are read, though every listed cut exempts its frames, so a glitch behind the 17th cut of a ticker passes; 13 cuts listed on a stutter's catch-ups pass; and a 2-frame full-view white flash with both edges listed passes. A 3-frame blink whose second cut falls in the first cut's onset window fails the envelope. A page that reports no objects is not read for its cuts, so a small cut there passes whatever it changes.
+- Interrupt (a choreo page). A value that only the control moves (a row that collapses on delete, a like that fills, an add to cart) has a jump bound of its clean run's largest step, often 0, so it fails: a row collapse of 5.388 px in one frame against 0. The rest press lands at the centre of the control's box. It misses a control that depends on where it is pressed (a scrubber: the thumb rests at 440), a ring's hole, a control off screen and one that is hidden, so those pages fail; and the page's background counts as a control, so a frozen sequence behind a floating button whose centre hits an unrelated button passes. A control at opacity 0 still takes the press and excuses a frozen sequence. A value the page reports only after a press is not checked. A rest is matched value by value, so a split state (some pieces docked while the others finish, a backdrop gone while the panel opens, one bar out and two never arrived) passes. A stalled answer from the control matches its own toggle run: a second tap that fades a toast out only to 0.5 passes. A peek that holds 2.5 s at rest becomes a reference rest when it is pressed mid-move, since the run that presses it there is read for the sequence's length and 1 s more, and a page that is still at the end of that is at rest. The hit test reads the exact press time, not the last drawn frame as a browser does, so a page that hit-tests its last drawn frame fails. A control drawn on a canvas is not an element, and a control inside a shadow root or an iframe is not seen either (the hit test stops at an open shadow host and at an iframe), so the gate does not see them and such a page fails with a piece stuck halfway.
+- Stepped. See the known limits of `stepped` in `kinds/rules.md`.
+- A part no value reports. One that moves only while some value moves passes on a page with no `objects`: a second part of one transition, and anything beside a loop that never rests. So does one held in drawings, one that creeps by whole pixels (about 30 px a second or less), one that comes and goes in less than about half a second between two screenshots (longer on a page that is still for over 5 s in all), one that changes 64 px or less, and one that starts after the frames the rules read. One that moves only in the first second or less after a rounded value's last step (or before its first) passes too.
+- Text and digits. A stopwatch in hundredths, or text typed faster than about 30 letters a second, reads as motion with no value behind it. Report its count, or name it in `unjudged`.
+- Time step. A move that is over within 4 frames of its fastest step shows no cap; a `note:` says so when every move on the page is that short. A second move of the same value in the same stage (before, during or after the input), on a clock of its own with no cap, passes. A cap of 75 to 100 ms can pass, though the rule asks for 67.
+- Measured. A body's own value named in `measured` hides its faults from every motion rule, and only the recording judges it. The gate cannot tell, so it prints the names. A choreo page with one move of its own passes as a sequence when a measured count or box starts at other times.
+- Listed cuts. A cut listed in the middle of ordinary motion hides a teleport inside the moving part's boxes (a 167 px skip in a slide), and one cut excuses a jump of every boxed part (a cut on a light that excuses an 80 px jump of a card). A scene change is 3 times the most any other pair changes, so on a page whose other motion is slow or small any glitch counts as one. A cut on a frame where nothing changes passes on any moving page, and its exemption of the step into it and the step out of it hides a teleport there. Only the first 16 cuts are read, though every listed cut exempts its frames, so a glitch behind the 17th cut of a ticker passes; 13 cuts listed on a stutter's catch-ups pass; and a 2-frame full-view white flash with both edges listed passes. On a page with 16 cuts or more the cuts take every pair the gate picks, so a slow object gets none and may slide in its box over a drawing that stands still. A slow object that never moves more than 2 px between two cuts gets no pair of its own, so its box may drift there over a drawing that stands still. A title that fades in behind a cut over a gradient can fail as a box too big for what it draws. A dip to black fails, listed as a cut or not. A 3-frame blink whose second cut falls in the first cut's onset window fails the envelope. A page that reports no objects is not read for its cuts, so a small cut there passes whatever it changes.
 
 The example check is a second check. It compares a reference example's page to its own
 `trace.json`. It has no command:
@@ -378,13 +321,27 @@ window.__state = () => ({
   than half the viewport, is left out: a background that pans inside its still box changes its look,
   not its place. A box that jumps far, all at once, needs a value in its `moves` that changes in that
   frame, is not an `index`, and explains the jump. The kind gate's `objects` rule checks both
-  (`kinds/<kind>/rules.md`).
+  (`kinds/rules.md`).
 - The kind gate's `drawn` rule screenshots pairs of frames and checks that the boxes hold what
   changes on screen. So once a page reports objects, every drawn thing that moves needs a box. A
   background that moves on its own is an object too: its box covers more than half the viewport,
-  and the rule reads it as ambient (`kinds/<kind>/rules.md`).
+  and the rule reads it as ambient (`kinds/rules.md`).
 
-Without `objects`, the gate reads the page as before.
+Without `objects`, the gate still compares the screen with the values: nothing may move on screen while no value does, and
+something must change where a value moves. It cannot tell a part that moves only while a value does, and prints a `note:`
+that says so.
+
+### What the gate cannot judge
+
+`window.__state()` may also return `unjudged`, a list of names: a part that moves with no value behind it, in your own words,
+or a value that a visitor starts by hand live and that only `?seek` plays by itself.
+
+```js
+window.__state = () => ({ values: { dotY }, unjudged: ["clouds"] });
+```
+
+The gate then does not look at the still page for motion, or does not ask the live run to move that value, and prints the
+list in a `note:` line. Report a value where you can: no rule judges a part that is only named.
 
 ## Project moments
 
